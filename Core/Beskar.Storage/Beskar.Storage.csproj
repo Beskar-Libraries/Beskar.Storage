@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <Title>Beskar.Storage</Title>
+      <Description>Unified .NET 11 blob storage swapping cleanly between Local Disk (1-binary), zero-SDK S3/R2/MinIO SigV4, multi-store routing, magic-byte MIME verification, HMAC and SigV4 presigned URLs, pre-compressed Brotli/Zstd static assets, framework-agnostic HTTP dispatch, pure-managed zero-CVE PNG imaging, and cached responsive media pipelines.</Description>
+      <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
+      <IsAotCompatible>true</IsAotCompatible>
+      <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+      <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\Beskar.Storage.Contracts\Beskar.Storage.Contracts.csproj" />
+      <ProjectReference Include="..\..\Generators\Beskar.Storage.Generator\Beskar.Storage.Generator.csproj" ReferenceOutputAssembly="false" PrivateAssets="all" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Beskar.Memory" />
+      <PackageReference Include="ZstdSharp.Port" />
+   </ItemGroup>
+
+   <PropertyGroup>
+      <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);PackAnalyzer</TargetsForTfmSpecificContentInPackage>
+   </PropertyGroup>
+
+   <Target Name="PackAnalyzer">
+      <PropertyGroup>
+         <_GeneratorAssemblyPath>$(MSBuildThisFileDirectory)../../Generators/Beskar.Storage.Generator/bin/$(Configuration)/netstandard2.0/Beskar.Storage.Generator.dll</_GeneratorAssemblyPath>
+      </PropertyGroup>
+      <Error Condition="!Exists('$(_GeneratorAssemblyPath)')" Text="Expected bundled source generator assembly was not found at '$(_GeneratorAssemblyPath)'. Build Beskar.Storage.Generator before packing." />
+      <ItemGroup>
+         <TfmSpecificPackageFile Include="$(_GeneratorAssemblyPath)" PackagePath="analyzers/dotnet/cs" />
+      </ItemGroup>
+   </Target>
+
+</Project>

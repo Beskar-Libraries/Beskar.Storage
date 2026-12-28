@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <OutputType>Exe</OutputType>
+      <IsPackable>false</IsPackable>
+      <IsTestProject>true</IsTestProject>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Storage.Contracts\Beskar.Storage.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Storage\Beskar.Storage.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Storage.Secrets\Beskar.Storage.Secrets.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Storage.Sqlite\Beskar.Storage.Sqlite.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Storage.PostgreSql\Beskar.Storage.PostgreSql.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Storage.Audit\Beskar.Storage.Audit.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Storage.Leases\Beskar.Storage.Leases.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Storage.AspNetCore\Beskar.Storage.AspNetCore.csproj" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Beskar.Audit" />
+      <PackageReference Include="Beskar.Leases" />
+      <PackageReference Include="Beskar.Secrets" />
+      <PackageReference Include="Microsoft.AspNetCore.TestHost" />
+      <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+      <PackageReference Include="TUnit" />
+   </ItemGroup>
+
+</Project>

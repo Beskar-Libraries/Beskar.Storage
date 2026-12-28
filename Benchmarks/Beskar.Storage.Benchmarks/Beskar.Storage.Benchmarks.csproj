@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <OutputType>Exe</OutputType>
+      <IsPackable>false</IsPackable>
+      <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Storage.Contracts\Beskar.Storage.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Storage\Beskar.Storage.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Storage.Secrets\Beskar.Storage.Secrets.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Storage.Sqlite\Beskar.Storage.Sqlite.csproj" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <PackageReference Include="BenchmarkDotNet" />
+      <PackageReference Include="Beskar.Secrets" />
+   </ItemGroup>
+
+</Project>

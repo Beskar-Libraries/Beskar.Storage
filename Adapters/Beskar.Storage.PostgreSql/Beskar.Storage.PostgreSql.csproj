@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <Title>Beskar.Storage.PostgreSql</Title>
+      <Description>Enterprise chunked PostgreSQL database IBlobStore adapter for Beskar.Storage with cross-chunk range reads, conditional writes, TTL sweeping, and multipart uploads.</Description>
+      <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
+      <IsAotCompatible>true</IsAotCompatible>
+      <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Storage.Contracts\Beskar.Storage.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Storage\Beskar.Storage.csproj" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Npgsql" />
+   </ItemGroup>
+
+</Project>

@@ -1,0 +1,53 @@
+<Solution>
+   <Folder Name="/Additional Files/">
+      <File Path=".editorconfig" />
+      <File Path=".gitattributes" />
+      <File Path=".gitignore" />
+      <File Path="CODE_OF_CONDUCT.md" />
+      <File Path="CodeStyle.md" />
+      <File Path="CONTRIBUTING.md" />
+      <File Path="Directory.Build.props" />
+      <File Path="Directory.Packages.props" />
+      <File Path="global.json" />
+      <File Path="LICENSE.md" />
+      <File Path="NuGet.Config" />
+      <File Path="README.md" />
+      <File Path="SECURITY.md" />
+   </Folder>
+   <Folder Name="/Documentation/">
+      <File Path="Documentation/README.md" />
+   </Folder>
+   <Folder Name="/Core/">
+      <Project Path="Core/Beskar.Storage.Contracts/Beskar.Storage.Contracts.csproj" />
+      <Project Path="Core/Beskar.Storage/Beskar.Storage.csproj" />
+   </Folder>
+   <Folder Name="/Generators/">
+      <Project Path="Generators/Beskar.Storage.Generator/Beskar.Storage.Generator.csproj" />
+   </Folder>
+   <Folder Name="/Adapters/">
+      <Project Path="Adapters/Beskar.Storage.AspNetCore/Beskar.Storage.AspNetCore.csproj" />
+      <Project Path="Adapters/Beskar.Storage.Secrets/Beskar.Storage.Secrets.csproj" />
+      <Project Path="Adapters/Beskar.Storage.Sqlite/Beskar.Storage.Sqlite.csproj" />
+      <Project Path="Adapters/Beskar.Storage.PostgreSql/Beskar.Storage.PostgreSql.csproj" />
+      <Project Path="Adapters/Beskar.Storage.Audit/Beskar.Storage.Audit.csproj" />
+      <Project Path="Adapters/Beskar.Storage.Leases/Beskar.Storage.Leases.csproj" />
+   </Folder>
+   <Folder Name="/Host/">
+      <Project Path="Host/Beskar.Storage.Server/Beskar.Storage.Server.csproj" />
+   </Folder>
+   <Folder Name="/Examples/">
+      <Project Path="Examples/Beskar.Storage.Example.Core/Beskar.Storage.Example.Core.csproj" />
+      <Project Path="Examples/Beskar.Storage.Example.AspNetCore/Beskar.Storage.Example.AspNetCore.csproj" />
+      <Project Path="Examples/Beskar.Storage.Example.CustomHost/Beskar.Storage.Example.CustomHost.csproj" />
+      <Project Path="Examples/Beskar.Storage.Example.EncryptionAndAudit/Beskar.Storage.Example.EncryptionAndAudit.csproj" />
+      <Project Path="Examples/Beskar.Storage.Example.MediaPipeline/Beskar.Storage.Example.MediaPipeline.csproj" />
+   </Folder>
+   <Folder Name="/Benchmarks/">
+      <Project Path="Benchmarks/Beskar.Storage.Benchmarks/Beskar.Storage.Benchmarks.csproj" />
+   </Folder>
+   <Folder Name="/Tests/">
+      <Project Path="Tests/Beskar.Storage.Tests/Beskar.Storage.Tests.csproj" />
+      <Project Path="Tests/Beskar.Storage.Generator.Tests/Beskar.Storage.Generator.Tests.csproj" />
+      <Project Path="Tests/Beskar.Storage.Adapters.Tests/Beskar.Storage.Adapters.Tests.csproj" />
+   </Folder>
+</Solution>

@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <OutputType>Exe</OutputType>
+      <IsPackable>false</IsPackable>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <FrameworkReference Include="Microsoft.AspNetCore.App" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Storage.Contracts\Beskar.Storage.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Storage\Beskar.Storage.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Storage.AspNetCore\Beskar.Storage.AspNetCore.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Storage.Sqlite\Beskar.Storage.Sqlite.csproj" />
+      <ProjectReference Include="..\..\Generators\Beskar.Storage.Generator\Beskar.Storage.Generator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+   </ItemGroup>
+
+</Project>

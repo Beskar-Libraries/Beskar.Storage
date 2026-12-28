@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+   <PropertyGroup>
+      <Title>Beskar.Storage.Server</Title>
+      <Description>Self-hostable enterprise multi-store blob, static asset, S3 SigV4 gateway, and responsive media server.</Description>
+      <IsPackable>false</IsPackable>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Storage.Contracts\Beskar.Storage.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Storage\Beskar.Storage.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Storage.AspNetCore\Beskar.Storage.AspNetCore.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Storage.Sqlite\Beskar.Storage.Sqlite.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Storage.Secrets\Beskar.Storage.Secrets.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Storage.Audit\Beskar.Storage.Audit.csproj" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Beskar.Audit" />
+      <PackageReference Include="Beskar.Secrets" />
+   </ItemGroup>
+
+</Project>
