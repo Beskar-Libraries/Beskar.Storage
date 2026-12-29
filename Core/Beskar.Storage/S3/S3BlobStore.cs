@@ -104,10 +104,16 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
 
       var opts = options ?? BlobPutOptions.Default;
 
-      if (!StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.CacheControl)
+      if (opts.MaxBytes is <= 0)
+      {
+         return new(StorageError.InvalidArgument("MaxBytes must be greater than zero.", Name, key.Value));
+      }
+
+      if (!StorageHeaderSanitizer.IsSafeOptionalContentType(opts.ContentType)
+         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.CacheControl)
          || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.ContentDisposition))
       {
-         return new(StorageError.InvalidArgument("HTTP headers must not contain CR or LF characters.", Name, key.Value));
+         return new(StorageError.InvalidArgument("HTTP headers must be valid and header-safe.", Name, key.Value));
       }
 
       var maxBytes = Math.Min(opts.MaxBytes ?? _options.MaxBlobBytes, _options.MaxBlobBytes);
@@ -129,6 +135,14 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
       else
       {
          contentType = opts.ContentType ?? MagicMimeInspector.GetMimeTypeForExtension(key.AsSpan());
+      }
+
+      if (!MimePolicy.IsAllowedByList(contentType, opts.AllowedMimeTypes))
+      {
+         return new(StorageError.DisallowedContentType(
+            $"Content type '{contentType}' is not permitted by upload allowlist.",
+            Name,
+            key.Value));
       }
 
       var threshold = Math.Max(1024 * 1024L, _options.MultipartThresholdBytes);
@@ -178,10 +192,16 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
 
       var opts = options ?? BlobPutOptions.Default;
 
-      if (!StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.CacheControl)
+      if (opts.MaxBytes is <= 0)
+      {
+         return new(StorageError.InvalidArgument("MaxBytes must be greater than zero.", Name, key.Value));
+      }
+
+      if (!StorageHeaderSanitizer.IsSafeOptionalContentType(opts.ContentType)
+         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.CacheControl)
          || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.ContentDisposition))
       {
-         return new(StorageError.InvalidArgument("HTTP headers must not contain CR or LF characters.", Name, key.Value));
+         return new(StorageError.InvalidArgument("HTTP headers must be valid and header-safe.", Name, key.Value));
       }
 
       var maxBytes = Math.Min(opts.MaxBytes ?? _options.MaxBlobBytes, _options.MaxBlobBytes);
@@ -214,6 +234,14 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
       else
       {
          contentType = opts.ContentType ?? MagicMimeInspector.GetMimeTypeForExtension(key.AsSpan());
+      }
+
+      if (!MimePolicy.IsAllowedByList(contentType, opts.AllowedMimeTypes))
+      {
+         return new(StorageError.DisallowedContentType(
+            $"Content type '{contentType}' is not permitted by upload allowlist.",
+            Name,
+            key.Value));
       }
 
       return await PutSingleBufferAsync(key, content.ToArray(), contentType, opts, ct).ConfigureAwait(false);
@@ -328,6 +356,11 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
          var owningStream = new ResponseOwningStream(innerStream, response);
          return new(new BlobReadResult(metadata, owningStream, isPartial, rangeStart, rangeEnd, totalLength));
       }
+      catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+      {
+         response?.Dispose();
+         return new(StorageError.Timeout("S3 GET request timed out.", Name, key.Value, ex));
+      }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
          response?.Dispose();
@@ -357,6 +390,10 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
          }
 
          return new(ExtractMetadataFromHeaders(key, response));
+      }
+      catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+      {
+         return new(StorageError.Timeout("S3 HEAD request timed out.", Name, key.Value, ex));
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
@@ -404,6 +441,10 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
          }
 
          return new(true);
+      }
+      catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+      {
+         return new(StorageError.Timeout("S3 DELETE request timed out.", Name, key.Value, ex));
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
@@ -534,6 +575,10 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
          var xml = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
          return new(S3XmlParser.ParseListObjectsV2(xml, Name, _normalizedPrefix));
       }
+      catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+      {
+         return new(StorageError.Timeout("S3 ListObjectsV2 request timed out.", Name, opts.Prefix, ex));
+      }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
          return new(StorageError.BackendUnavailable("S3 ListObjectsV2 request failed.", Name, opts.Prefix, ex));
@@ -580,6 +625,10 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
 
          return await GetMetadataAsync(destinationKey, ct).ConfigureAwait(false);
       }
+      catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+      {
+         return new(StorageError.Timeout("S3 CopyObject request timed out.", Name, destinationKey.Value, ex));
+      }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
          return new(StorageError.BackendUnavailable("S3 CopyObject request failed.", Name, destinationKey.Value, ex));
@@ -601,21 +650,31 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
             StorageError.InvalidKey("Blob key must not be empty.")));
       }
 
-      if (request.ExpiresIn <= TimeSpan.Zero || request.ExpiresIn > _options.MaxPresignLifetime)
+      var effectiveMaxLifetime = _options.MaxPresignLifetime > TimeSpan.FromDays(7)
+         ? TimeSpan.FromDays(7)
+         : _options.MaxPresignLifetime;
+
+      if (!Enum.IsDefined(request.Method))
+      {
+         return ValueTask.FromResult(new Result<PresignedUrlResult, StorageError>(
+            StorageError.InvalidArgument("Unsupported presign HTTP method.", Name, request.Key.Value)));
+      }
+
+      if (request.ExpiresIn <= TimeSpan.Zero || request.ExpiresIn > effectiveMaxLifetime)
       {
          return ValueTask.FromResult(new Result<PresignedUrlResult, StorageError>(
             StorageError.InvalidArgument("Presigned URL expiry is outside allowed S3 SigV4 bounds (1s to 7d).", Name, request.Key.Value)));
       }
 
-      if (!StorageHeaderSanitizer.IsSafeOptionalHeaderValue(request.ContentType)
+      if (!StorageHeaderSanitizer.IsSafeOptionalContentType(request.ContentType)
          || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(request.ContentDisposition))
       {
          return ValueTask.FromResult(new Result<PresignedUrlResult, StorageError>(
-            StorageError.InvalidArgument("Presigned URL header values must not contain CR or LF characters.", Name, request.Key.Value)));
+            StorageError.InvalidArgument("Presigned URL header values must be valid and header-safe.", Name, request.Key.Value)));
       }
 
       var now = _timeProvider.GetUtcNow();
-      var expiresSeconds = Math.Max(1, (int)Math.Ceiling(request.ExpiresIn.TotalSeconds));
+      var expiresSeconds = Math.Clamp((int)Math.Ceiling(request.ExpiresIn.TotalSeconds), 1, 604800);
       var targetUri = BuildObjectUri(request.Key);
       var extraQuery = new Dictionary<string, string>(StringComparer.Ordinal);
       var signedHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -682,9 +741,13 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
             _timeProvider.GetElapsedTime(start),
             response.IsSuccessStatusCode ? null : $"Bucket HEAD returned HTTP {((int)response.StatusCode).ToString(CultureInfo.InvariantCulture)}.");
       }
-      catch (Exception ex)
+      catch (OperationCanceledException) when (ct.IsCancellationRequested)
       {
-         return new BlobStoreHealth(Name, ProviderKind, IsHealthy: false, Capabilities, _timeProvider.GetElapsedTime(start), ex.Message);
+         throw;
+      }
+      catch
+      {
+         return new BlobStoreHealth(Name, ProviderKind, IsHealthy: false, Capabilities, _timeProvider.GetElapsedTime(start), "S3 health probe failed.");
       }
    }
 
@@ -696,7 +759,20 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
    {
       ObjectDisposedException.ThrowIf(_disposed, this);
 
+      if (key.IsEmpty)
+      {
+         return new(StorageError.InvalidKey("Blob key must not be empty.", Name));
+      }
+
       var opts = options ?? BlobPutOptions.Default;
+
+      if (!StorageHeaderSanitizer.IsSafeOptionalContentType(opts.ContentType)
+         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.CacheControl)
+         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.ContentDisposition))
+      {
+         return new(StorageError.InvalidArgument("HTTP headers must be valid and header-safe.", Name, key.Value));
+      }
+
       var contentType = opts.ContentType ?? MagicMimeInspector.GetMimeTypeForExtension(key.AsSpan());
       var uri = BuildObjectUri(key, "uploads=");
 
@@ -726,6 +802,10 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
          }
 
          return new(new MultipartUploadSession(uploadId, Name, key, contentType, _timeProvider.GetUtcNow(), null));
+      }
+      catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+      {
+         return new(StorageError.Timeout("S3 InitiateMultipartUpload timed out.", Name, key.Value, ex));
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
@@ -850,6 +930,10 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
             LastModifiedUtc = now
          });
       }
+      catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+      {
+         return new(StorageError.Timeout("S3 CompleteMultipartUpload timed out.", Name, key.Value, ex));
+      }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
          return new(StorageError.BackendUnavailable("S3 CompleteMultipartUpload failed.", Name, key.Value, ex));
@@ -875,6 +959,10 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
          return response.IsSuccessStatusCode || response.StatusCode == HttpStatusCode.NotFound
             ? new()
             : new(await MapErrorResponseAsync(response, key.Value, ct).ConfigureAwait(false));
+      }
+      catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+      {
+         return new(StorageError.Timeout("S3 AbortMultipartUpload timed out.", Name, key.Value, ex));
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
@@ -909,7 +997,7 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
       var shaHex = AwsSigV4Signer.ComputePayloadSha256Hex(payload);
 
       if (!string.IsNullOrEmpty(opts.ExpectedSha256Hex)
-         && !string.Equals(opts.ExpectedSha256Hex.Trim(), shaHex, StringComparison.OrdinalIgnoreCase))
+         && !StorageHeaderSanitizer.FixedTimeHexEquals(opts.ExpectedSha256Hex.Trim(), shaHex))
       {
          return new(StorageError.ChecksumMismatch("Computed SHA-256 digest does not match ExpectedSha256Hex.", Name, key.Value));
       }
@@ -968,6 +1056,10 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
                ? ReadOnlyDictionary<string, string>.Empty
                : new Dictionary<string, string>(opts.CustomMetadata, StringComparer.Ordinal)
          });
+      }
+      catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+      {
+         return new(StorageError.Timeout("S3 PUT request timed out.", Name, key.Value, ex));
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
@@ -1036,7 +1128,7 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
 
             if (totalBytes > maxBytes)
             {
-               await AbortMultipartUploadAsync(uploadId, key, ct).ConfigureAwait(false);
+               await AbortMultipartUploadAsync(uploadId, key, CancellationToken.None).ConfigureAwait(false);
                return new(StorageError.PayloadTooLarge(
                   $"Upload exceeds maximum size of {maxBytes.ToString(CultureInfo.InvariantCulture)} bytes.",
                   Name,
@@ -1049,7 +1141,7 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
 
             if (partRes.Failed)
             {
-               await AbortMultipartUploadAsync(uploadId, key, ct).ConfigureAwait(false);
+               await AbortMultipartUploadAsync(uploadId, key, CancellationToken.None).ConfigureAwait(false);
                return new(partRes.Error);
             }
 
@@ -1061,9 +1153,9 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
          var shaHex = Convert.ToHexStringLower(digest);
 
          if (!string.IsNullOrEmpty(opts.ExpectedSha256Hex)
-            && !string.Equals(opts.ExpectedSha256Hex.Trim(), shaHex, StringComparison.OrdinalIgnoreCase))
+            && !StorageHeaderSanitizer.FixedTimeHexEquals(opts.ExpectedSha256Hex.Trim(), shaHex))
          {
-            await AbortMultipartUploadAsync(uploadId, key, ct).ConfigureAwait(false);
+            await AbortMultipartUploadAsync(uploadId, key, CancellationToken.None).ConfigureAwait(false);
             return new(StorageError.ChecksumMismatch("Computed SHA-256 digest does not match ExpectedSha256Hex.", Name, key.Value));
          }
 
@@ -1108,6 +1200,10 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
 
          var etag = response.Headers.ETag?.Tag ?? StorageHeaderSanitizer.FormatStrongETag(shaHex);
          return new(new MultipartPartInfo(partNumber, StorageHeaderSanitizer.FormatStrongETag(etag), count, shaHex));
+      }
+      catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+      {
+         return new(StorageError.Timeout("S3 UploadPart timed out.", Name, key.Value, ex));
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {

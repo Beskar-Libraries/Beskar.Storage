@@ -326,7 +326,12 @@ public sealed class AwsSigV4Signer : IDisposable
 
          if (seg.IsEmpty)
          {
-            continue;
+            return false;
+         }
+
+         if (semi >= 0 && remainingHeaders.IsEmpty)
+         {
+            return false;
          }
 
          var name = IsAlreadyLowerAscii(seg) ? seg.ToString() : seg.ToString().ToLowerInvariant();
@@ -617,22 +622,22 @@ public sealed class AwsSigV4Signer : IDisposable
    /// <inheritdoc />
    public void Dispose()
    {
-      if (_disposed)
-      {
-         return;
-      }
-
-      _disposed = true;
-      CryptographicOperations.ZeroMemory(_secretPrefixedBytes);
-      CryptographicOperations.ZeroMemory(_accessKeyHash);
-
-      if (_sessionTokenHash is not null)
-      {
-         CryptographicOperations.ZeroMemory(_sessionTokenHash);
-      }
-
       lock (_signingKeyCacheLock)
       {
+         if (_disposed)
+         {
+            return;
+         }
+
+         _disposed = true;
+         CryptographicOperations.ZeroMemory(_secretPrefixedBytes);
+         CryptographicOperations.ZeroMemory(_accessKeyHash);
+
+         if (_sessionTokenHash is not null)
+         {
+            CryptographicOperations.ZeroMemory(_sessionTokenHash);
+         }
+
          if (_cachedSigningKey is not null)
          {
             CryptographicOperations.ZeroMemory(_cachedSigningKey);
@@ -680,7 +685,7 @@ public sealed class AwsSigV4Signer : IDisposable
 
       if (!TryParseAmzDate(amzDate, out var signedAt)
          || !string.Equals(amzDate[..8], credParts[1], StringComparison.Ordinal)
-         || !int.TryParse(expiresText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var expiresSec)
+         || !int.TryParse(expiresText, NumberStyles.None, CultureInfo.InvariantCulture, out var expiresSec)
          || expiresSec is <= 0 or > 604800)
       {
          return false;
@@ -700,7 +705,7 @@ public sealed class AwsSigV4Signer : IDisposable
          }
       }
 
-      var signedHeaderNames = signedHeadersCsv.Split(';', StringSplitOptions.RemoveEmptyEntries);
+      var signedHeaderNames = signedHeadersCsv.Split(';');
 
       if (signedHeaderNames.Length == 0)
       {
@@ -923,45 +928,41 @@ public sealed class AwsSigV4Signer : IDisposable
    {
       lock (_signingKeyCacheLock)
       {
+         ObjectDisposedException.ThrowIf(_disposed, this);
+
          if (_cachedSigningKey is not null && string.Equals(_cachedDateStamp, dateStamp, StringComparison.Ordinal))
          {
             _cachedSigningKey.CopyTo(destination);
             return;
          }
-      }
 
-      Span<byte> dateBytes = stackalloc byte[8];
-      Span<byte> kDate = stackalloc byte[HMACSHA256.HashSizeInBytes];
-      Span<byte> kRegion = stackalloc byte[HMACSHA256.HashSizeInBytes];
-      Span<byte> kService = stackalloc byte[HMACSHA256.HashSizeInBytes];
+         Span<byte> dateBytes = stackalloc byte[8];
+         Span<byte> kDate = stackalloc byte[HMACSHA256.HashSizeInBytes];
+         Span<byte> kRegion = stackalloc byte[HMACSHA256.HashSizeInBytes];
+         Span<byte> kService = stackalloc byte[HMACSHA256.HashSizeInBytes];
 
-      try
-      {
-         Encoding.ASCII.GetBytes(dateStamp, dateBytes);
-         HMACSHA256.HashData(_secretPrefixedBytes, dateBytes, kDate);
-         HMACSHA256.HashData(kDate, _regionBytes, kRegion);
-         HMACSHA256.HashData(kRegion, _serviceBytes, kService);
-         HMACSHA256.HashData(kService, RequestTerminator, destination);
-
-         lock (_signingKeyCacheLock)
+         try
          {
-            if (!_disposed)
-            {
-               if (_cachedSigningKey is null)
-               {
-                  _cachedSigningKey = new byte[HMACSHA256.HashSizeInBytes];
-               }
+            Encoding.ASCII.GetBytes(dateStamp, dateBytes);
+            HMACSHA256.HashData(_secretPrefixedBytes, dateBytes, kDate);
+            HMACSHA256.HashData(kDate, _regionBytes, kRegion);
+            HMACSHA256.HashData(kRegion, _serviceBytes, kService);
+            HMACSHA256.HashData(kService, RequestTerminator, destination);
 
-               destination.CopyTo(_cachedSigningKey);
-               _cachedDateStamp = dateStamp;
+            if (_cachedSigningKey is null)
+            {
+               _cachedSigningKey = new byte[HMACSHA256.HashSizeInBytes];
             }
+
+            destination.CopyTo(_cachedSigningKey);
+            _cachedDateStamp = dateStamp;
          }
-      }
-      finally
-      {
-         CryptographicOperations.ZeroMemory(kDate);
-         CryptographicOperations.ZeroMemory(kRegion);
-         CryptographicOperations.ZeroMemory(kService);
+         finally
+         {
+            CryptographicOperations.ZeroMemory(kDate);
+            CryptographicOperations.ZeroMemory(kRegion);
+            CryptographicOperations.ZeroMemory(kService);
+         }
       }
    }
 
@@ -1250,23 +1251,47 @@ public sealed class AwsSigV4Signer : IDisposable
       signature = string.Empty;
 
       var body = header["AWS4-HMAC-SHA256 ".Length..];
-      var parts = body.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+      var parts = body.Split(',', StringSplitOptions.TrimEntries);
 
       for (var i = 0; i < parts.Length; i++)
       {
          var part = parts[i];
 
+         if (part.Length == 0)
+         {
+            return false;
+         }
+
          if (part.StartsWith("Credential=", StringComparison.Ordinal))
          {
+            if (credential.Length > 0)
+            {
+               return false;
+            }
+
             credential = part["Credential=".Length..];
          }
          else if (part.StartsWith("SignedHeaders=", StringComparison.Ordinal))
          {
+            if (signedHeaders.Length > 0)
+            {
+               return false;
+            }
+
             signedHeaders = part["SignedHeaders=".Length..];
          }
          else if (part.StartsWith("Signature=", StringComparison.Ordinal))
          {
+            if (signature.Length > 0)
+            {
+               return false;
+            }
+
             signature = part["Signature=".Length..];
+         }
+         else
+         {
+            return false;
          }
       }
 

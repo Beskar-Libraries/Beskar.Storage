@@ -335,7 +335,7 @@ internal static class S3XmlParser
 
       return rawKey.StartsWith(stripKeyPrefix, StringComparison.Ordinal)
          ? rawKey[stripKeyPrefix.Length..]
-         : rawKey;
+         : null;
    }
 
    private static string DecodeS3UrlKey(string value)
