@@ -3,6 +3,7 @@ using Beskar.Storage.Contracts.Enums;
 using Beskar.Storage.Contracts.Interfaces;
 using Beskar.Storage.Contracts.Models;
 using Beskar.Storage.Contracts.Primitives;
+using Beskar.Storage.Hosting;
 using Beskar.Storage.Mime;
 
 namespace Beskar.Storage.Routing;
@@ -47,28 +48,63 @@ public sealed class ValidatingBlobStore : IBlobStore
       ArgumentNullException.ThrowIfNull(content);
 
       var opts = options ?? BlobPutOptions.Default;
-      using var peekable = await PeekableStream.CreateAsync(content, MagicMimeInspector.RecommendedHeaderBytes, leaveOpen: true, ct).ConfigureAwait(false);
-      var verify = _mimeInspector.Verify(peekable.PeekedSpan, key, opts.ContentType);
-
-      if (verify.Failed)
-      {
-         return new(verify.Error with { StoreName = Name });
-      }
-
       var effectiveMax = _maxBlobBytes is null
          ? opts.MaxBytes
          : opts.MaxBytes is null
             ? _maxBlobBytes
             : Math.Min(_maxBlobBytes.Value, opts.MaxBytes.Value);
 
-      var updatedOpts = opts with
+      if (effectiveMax is <= 0)
       {
-         ContentType = verify.Success.MimeType,
-         MaxBytes = effectiveMax,
-         VerifyMagicBytes = false
-      };
+         return new(StorageError.InvalidArgument("MaxBytes must be greater than zero.", Name, key.Value));
+      }
 
-      return await _inner.PutAsync(key, peekable, updatedOpts, ct).ConfigureAwait(false);
+      using var bounded = effectiveMax is not null ? new BoundedRequestStream(content, effectiveMax.Value) : null;
+      var sourceStream = (Stream?)bounded ?? content;
+      PeekableStream peekable;
+
+      try
+      {
+         peekable = await PeekableStream.CreateAsync(sourceStream, MagicMimeInspector.RecommendedHeaderBytes, leaveOpen: true, ct).ConfigureAwait(false);
+      }
+      catch (InvalidDataException)
+      {
+         return new(StorageError.PayloadTooLarge("Upload exceeds store validation limit.", Name, key.Value));
+      }
+
+      using (peekable)
+      {
+         var verify = _mimeInspector.Verify(peekable.PeekedSpan, key, opts.ContentType);
+
+         if (verify.Failed)
+         {
+            return new(verify.Error with { StoreName = Name });
+         }
+
+         if (!MimePolicy.IsAllowedByList(verify.Success.MimeType, opts.AllowedMimeTypes))
+         {
+            return new(StorageError.DisallowedContentType(
+               $"Content type '{verify.Success.MimeType}' is not permitted by bucket allowlist.",
+               Name,
+               key.Value));
+         }
+
+         var updatedOpts = opts with
+         {
+            ContentType = verify.Success.MimeType,
+            MaxBytes = effectiveMax,
+            VerifyMagicBytes = false
+         };
+
+         try
+         {
+            return await _inner.PutAsync(key, peekable, updatedOpts, ct).ConfigureAwait(false);
+         }
+         catch (InvalidDataException)
+         {
+            return new(StorageError.PayloadTooLarge("Upload exceeds store validation limit.", Name, key.Value));
+         }
+      }
    }
 
    /// <inheritdoc />
@@ -85,6 +121,11 @@ public sealed class ValidatingBlobStore : IBlobStore
             ? _maxBlobBytes
             : Math.Min(_maxBlobBytes.Value, opts.MaxBytes.Value);
 
+      if (effectiveMax is <= 0)
+      {
+         return new(StorageError.InvalidArgument("MaxBytes must be greater than zero.", Name, key.Value));
+      }
+
       if (effectiveMax is not null && content.Length > effectiveMax.Value)
       {
          return new(StorageError.PayloadTooLarge("Upload exceeds store validation limit.", Name, key.Value));
@@ -99,6 +140,14 @@ public sealed class ValidatingBlobStore : IBlobStore
       if (verify.Failed)
       {
          return new(verify.Error with { StoreName = Name });
+      }
+
+      if (!MimePolicy.IsAllowedByList(verify.Success.MimeType, opts.AllowedMimeTypes))
+      {
+         return new(StorageError.DisallowedContentType(
+            $"Content type '{verify.Success.MimeType}' is not permitted by bucket allowlist.",
+            Name,
+            key.Value));
       }
 
       var updatedOpts = opts with

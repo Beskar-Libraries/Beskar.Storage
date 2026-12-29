@@ -59,6 +59,11 @@ public sealed class MirroredBlobStore : IBlobStore
    {
       ArgumentNullException.ThrowIfNull(content);
 
+      if (options?.MaxBytes is <= 0)
+      {
+         return new(StorageError.InvalidArgument("MaxBytes must be greater than zero.", Name, key.Value));
+      }
+
       var maxBytes = options?.MaxBytes ?? 256L * 1024 * 1024;
       using var ms = new MemoryStream();
       using var chunkOwner = new MemoryOwner<byte>(65536, clearArray: false);
@@ -129,7 +134,7 @@ public sealed class MirroredBlobStore : IBlobStore
          return new(NormalizeReadStoreName(primaryResult.Success));
       }
 
-      if (!_options.FailoverOnRead)
+      if (!_options.FailoverOnRead || !ShouldFailoverRead(primaryResult.Error.Code))
       {
          return primaryResult;
       }
@@ -157,7 +162,7 @@ public sealed class MirroredBlobStore : IBlobStore
          return new(primaryResult.Success with { StoreName = Name });
       }
 
-      if (_options.FailoverOnRead)
+      if (_options.FailoverOnRead && ShouldFailoverRead(primaryResult.Error.Code))
       {
          for (var i = 0; i < _secondaries.Count; i++)
          {
@@ -299,6 +304,12 @@ public sealed class MirroredBlobStore : IBlobStore
          IsHealthy = primaryHealth.IsHealthy && (!_options.RequireAllReplicasOnWrite || allSecondariesHealthy)
       };
    }
+
+   private static bool ShouldFailoverRead(StorageErrorCode code)
+      => code is StorageErrorCode.BackendUnavailable
+         or StorageErrorCode.Timeout
+         or StorageErrorCode.InternalError
+         or StorageErrorCode.NotFound;
 
    private BlobReadResult NormalizeReadStoreName(BlobReadResult result)
    {

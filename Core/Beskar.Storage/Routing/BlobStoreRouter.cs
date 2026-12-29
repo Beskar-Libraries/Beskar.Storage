@@ -13,15 +13,22 @@ namespace Beskar.Storage.Routing;
 /// Multi-backing-store router orchestrating explicit store selection, declarative routing rules,
 /// cross-store streaming copies/moves with SHA-256 verification, health checks, and shielded observability.
 /// </summary>
-public sealed class BlobStoreRouter : IBlobStoreRouter
+public sealed class BlobStoreRouter : IBlobStoreRouter, IDisposable, IAsyncDisposable
 {
    private readonly ReadOnlyDictionary<string, IBlobStore> _stores;
+   private readonly IBlobStore[] _ownedStores;
    private readonly StorageRoutingRule[] _rules;
    private readonly ShieldedStorageObserver _observer;
    private readonly TimeProvider _timeProvider;
+   private int _disposed;
 
    /// <summary>Initializes a new <see cref="BlobStoreRouter"/> managing <paramref name="stores"/>.</summary>
    public BlobStoreRouter(IEnumerable<IBlobStore> stores, BlobStoreRouterOptions options)
+      : this(stores, options, ownedStores: null)
+   {
+   }
+
+   internal BlobStoreRouter(IEnumerable<IBlobStore> stores, BlobStoreRouterOptions options, IReadOnlyList<IBlobStore>? ownedStores)
    {
       ArgumentNullException.ThrowIfNull(stores);
       ArgumentNullException.ThrowIfNull(options);
@@ -47,6 +54,7 @@ public sealed class BlobStoreRouter : IBlobStoreRouter
 
       DefaultStoreName = options.DefaultStoreName;
       _stores = new ReadOnlyDictionary<string, IBlobStore>(map);
+      _ownedStores = ownedStores is { Count: > 0 } ? [.. ownedStores] : [];
 
       var ruleList = new List<StorageRoutingRule>(options.Rules);
 
@@ -209,13 +217,14 @@ public sealed class BlobStoreRouter : IBlobStoreRouter
       var start = _timeProvider.GetTimestamp();
       var result = await store.OpenReadAsync(key, options, ct).ConfigureAwait(false);
       var elapsed = _timeProvider.GetElapsedTime(start);
-      CompleteActivity(activity, result.HasValue, result.HasValue && !result.Success.NotModified ? result.Success.Metadata.ContentLength : 0, result.Failed ? result.Error : default);
+      var deliveredBytes = result.HasValue && !result.Success.NotModified ? result.Success.Length : 0;
+      CompleteActivity(activity, result.HasValue, deliveredBytes, result.Failed ? result.Error : default);
 
       await EmitTelemetryAsync(
          StorageOperationKind.Get,
          store.Name,
          key.Value,
-         result.HasValue && !result.Success.NotModified ? result.Success.Metadata.ContentLength : 0,
+         deliveredBytes,
          result.HasValue ? result.Success.Metadata.ContentType : null,
          elapsed,
          result.HasValue,
@@ -382,7 +391,7 @@ public sealed class BlobStoreRouter : IBlobStoreRouter
             ExpiresAtUtc = options.PreserveMetadata ? srcMeta.ExpiresAtUtc : null,
             CustomMetadata = options.PreserveMetadata ? srcMeta.CustomMetadata : null,
             Tags = options.PreserveMetadata ? srcMeta.Tags : null,
-            VerifyMagicBytes = true
+            VerifyMagicBytes = srcMeta.ContentEncoding == ContentCompression.None
          };
 
          result = await dstStore.PutAsync(options.DestinationKey, handle.Content, putOpts, ct).ConfigureAwait(false);
@@ -414,14 +423,36 @@ public sealed class BlobStoreRouter : IBlobStoreRouter
    {
       ArgumentNullException.ThrowIfNull(options);
 
-      var sourceStoreName = options.SourceStore ?? DefaultStoreName;
-      var destStoreName = options.DestinationStore ?? sourceStoreName;
+      var srcStoreResult = GetStore(options.SourceStore);
 
-      if (string.Equals(sourceStoreName, destStoreName, StringComparison.Ordinal) && options.SourceKey == options.DestinationKey)
+      if (srcStoreResult.Failed)
       {
-         return await GetMetadataAsync(options.SourceKey, sourceStoreName, ct).ConfigureAwait(false);
+         return new(srcStoreResult.Error);
       }
 
+      var dstStoreResult = GetStore(options.DestinationStore ?? options.SourceStore);
+
+      if (dstStoreResult.Failed)
+      {
+         return new(dstStoreResult.Error);
+      }
+
+      var srcStore = srcStoreResult.Success;
+      var dstStore = dstStoreResult.Success;
+
+      if (string.Equals(srcStore.Name, dstStore.Name, StringComparison.Ordinal) && options.SourceKey == options.DestinationKey)
+      {
+         return await srcStore.GetMetadataAsync(options.SourceKey, ct).ConfigureAwait(false);
+      }
+
+      var sourceMetaRes = await srcStore.GetMetadataAsync(options.SourceKey, ct).ConfigureAwait(false);
+
+      if (sourceMetaRes.Failed)
+      {
+         return sourceMetaRes;
+      }
+
+      var sourceETag = sourceMetaRes.Success.ETag;
       var start = _timeProvider.GetTimestamp();
       var copyResult = await CopyAcrossStoresAsync(options, ct).ConfigureAwait(false);
 
@@ -430,15 +461,7 @@ public sealed class BlobStoreRouter : IBlobStoreRouter
          return copyResult;
       }
 
-      var srcStoreResult = GetStore(sourceStoreName);
-
-      if (srcStoreResult.Failed)
-      {
-         return new(srcStoreResult.Error);
-      }
-
-      var srcStore = srcStoreResult.Success;
-      var deleteResult = await srcStore.DeleteAsync(options.SourceKey, ct: ct).ConfigureAwait(false);
+      var deleteResult = await srcStore.DeleteAsync(options.SourceKey, ifMatchETag: sourceETag, ct: ct).ConfigureAwait(false);
       var elapsed = _timeProvider.GetElapsedTime(start);
 
       await EmitTelemetryAsync(
@@ -451,7 +474,7 @@ public sealed class BlobStoreRouter : IBlobStoreRouter
          deleteResult.IsSuccess,
          deleteResult.Failed ? deleteResult.Error : default,
          null,
-         destStoreName,
+         dstStore.Name,
          options.DestinationKey.Value,
          ct).ConfigureAwait(false);
 
@@ -467,11 +490,11 @@ public sealed class BlobStoreRouter : IBlobStoreRouter
    public async ValueTask<IReadOnlyDictionary<string, BlobStoreHealth>> CheckAllHealthAsync(CancellationToken ct = default)
    {
       var results = new Dictionary<string, BlobStoreHealth>(_stores.Count, StringComparer.Ordinal);
-      var tasks = new List<(string Name, Task<BlobStoreHealth> Task)>(_stores.Count);
+      var tasks = new List<(string Name, IBlobStore Store, Task<BlobStoreHealth> Task)>(_stores.Count);
 
       foreach (var pair in _stores)
       {
-         tasks.Add((pair.Key, pair.Value.CheckHealthAsync(ct).AsTask()));
+         tasks.Add((pair.Key, pair.Value, ProbeStoreHealthSafeAsync(pair.Value, ct)));
       }
 
       for (var i = 0; i < tasks.Count; i++)
@@ -480,6 +503,86 @@ public sealed class BlobStoreRouter : IBlobStoreRouter
       }
 
       return results;
+   }
+
+   /// <inheritdoc />
+   public void Dispose()
+   {
+      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      {
+         return;
+      }
+
+      for (var i = _ownedStores.Length - 1; i >= 0; i--)
+      {
+         try
+         {
+            if (_ownedStores[i] is IDisposable disposable)
+            {
+               disposable.Dispose();
+            }
+            else if (_ownedStores[i] is IAsyncDisposable asyncDisposable)
+            {
+               asyncDisposable.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
+         }
+         catch
+         {
+            // ignored
+         }
+      }
+   }
+
+   /// <inheritdoc />
+   public async ValueTask DisposeAsync()
+   {
+      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      {
+         return;
+      }
+
+      for (var i = _ownedStores.Length - 1; i >= 0; i--)
+      {
+         try
+         {
+            if (_ownedStores[i] is IAsyncDisposable asyncDisposable)
+            {
+               await asyncDisposable.DisposeAsync().ConfigureAwait(false);
+            }
+            else if (_ownedStores[i] is IDisposable disposable)
+            {
+               disposable.Dispose();
+            }
+         }
+         catch
+         {
+            // ignored
+         }
+      }
+   }
+
+   private async Task<BlobStoreHealth> ProbeStoreHealthSafeAsync(IBlobStore store, CancellationToken ct)
+   {
+      var start = _timeProvider.GetTimestamp();
+
+      try
+      {
+         return await store.CheckHealthAsync(ct).ConfigureAwait(false);
+      }
+      catch (OperationCanceledException) when (ct.IsCancellationRequested)
+      {
+         throw;
+      }
+      catch
+      {
+         return new BlobStoreHealth(
+            store.Name,
+            store.ProviderKind,
+            IsHealthy: false,
+            store.Capabilities,
+            _timeProvider.GetElapsedTime(start),
+            Message: "Health check failed.");
+      }
    }
 
    private ValueTask EmitTelemetryAsync(
