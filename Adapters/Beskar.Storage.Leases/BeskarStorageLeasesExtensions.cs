@@ -1,4 +1,5 @@
 using Beskar.Leases.Contracts.Interfaces;
+using Beskar.Leases.Contracts.Primitives;
 using Beskar.Storage.Contracts.Interfaces;
 using Beskar.Storage.Extensions;
 using Microsoft.Extensions.DependencyInjection;
@@ -17,6 +18,13 @@ public static class BeskarStorageLeasesExtensions
       {
          ArgumentNullException.ThrowIfNull(builder);
          ArgumentException.ThrowIfNullOrWhiteSpace(scope);
+
+         var scopeCheck = LeaseValidation.ValidateResource(LeaseResource.Custom(scope, "probe"));
+
+         if (scopeCheck.Failed)
+         {
+            throw new ArgumentException($"Invalid lease scope '{scope}': {scopeCheck.Error.Message}", nameof(scope));
+         }
 
          builder.Services.AddSingleton<IStorageDistributedCoordinator>(sp => new BeskarLeasesStorageCoordinator(
             sp.GetRequiredService<ILeaseManager>(),

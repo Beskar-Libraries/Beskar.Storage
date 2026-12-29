@@ -61,26 +61,22 @@ public sealed class BeskarLeasesStorageCoordinator : IStorageDistributedCoordina
       if (leaseResult.Failed)
       {
          ct.ThrowIfCancellationRequested();
-         return await action(ct).ConfigureAwait(false);
+         throw new InvalidOperationException($"Failed to acquire exclusive storage lease for '{resourceKey}': {leaseResult.Error.Message}");
       }
 
       await using var handle = leaseResult.Success;
+
+      if (handle.IsLost || handle.LostToken.IsCancellationRequested)
+      {
+         throw new OperationCanceledException("Distributed storage lease was lost before exclusive execution began.", handle.LostToken);
+      }
+
       using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, handle.LostToken);
       return await action(linkedCts.Token).ConfigureAwait(false);
    }
 
    private LeaseResource BuildValidatedResource(string resourceKey)
    {
-      if (resourceKey.Length <= LeaseValidation.MaxSegmentLength)
-      {
-         var direct = LeaseResource.Custom(_scope, resourceKey);
-
-         if (LeaseValidation.ValidateResource(direct).HasValue)
-         {
-            return direct;
-         }
-      }
-
       var byteCount = Encoding.UTF8.GetByteCount(resourceKey);
       Span<byte> stack = stackalloc byte[256];
       using var owner = byteCount <= 256
