@@ -24,10 +24,24 @@ public sealed class PeekableStream : Stream
    }
 
    /// <summary>Gets the leading bytes already peeked from the stream.</summary>
-   public ReadOnlySpan<byte> PeekedSpan => _prefixOwner.Span[.._prefixLength];
+   public ReadOnlySpan<byte> PeekedSpan
+   {
+      get
+      {
+         ObjectDisposedException.ThrowIf(_disposed, this);
+         return _prefixOwner.Span[.._prefixLength];
+      }
+   }
 
    /// <summary>Gets the leading bytes already peeked from the stream as memory.</summary>
-   public ReadOnlyMemory<byte> PeekedMemory => _prefixOwner.Memory[.._prefixLength];
+   public ReadOnlyMemory<byte> PeekedMemory
+   {
+      get
+      {
+         ObjectDisposedException.ThrowIf(_disposed, this);
+         return _prefixOwner.Memory[.._prefixLength];
+      }
+   }
 
    /// <summary>Reads up to <paramref name="maxPeekBytes"/> from <paramref name="source"/> and returns a replayable stream.</summary>
    public static async ValueTask<PeekableStream> CreateAsync(
@@ -66,7 +80,7 @@ public sealed class PeekableStream : Stream
    }
 
    /// <inheritdoc />
-   public override bool CanRead => true;
+   public override bool CanRead => !_disposed;
 
    /// <inheritdoc />
    public override bool CanSeek => false;
@@ -139,6 +153,23 @@ public sealed class PeekableStream : Stream
 
    /// <inheritdoc />
    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+   /// <inheritdoc />
+   public override async ValueTask DisposeAsync()
+   {
+      if (!_disposed)
+      {
+         _disposed = true;
+         _prefixOwner.Dispose();
+
+         if (!_leaveOpen)
+         {
+            await _inner.DisposeAsync().ConfigureAwait(false);
+         }
+      }
+
+      GC.SuppressFinalize(this);
+   }
 
    /// <inheritdoc />
    protected override void Dispose(bool disposing)

@@ -1,11 +1,13 @@
 using System.Buffers.Binary;
 using System.Diagnostics.CodeAnalysis;
 using System.Text;
+using Beskar.Memory.Owners;
 using Beskar.Memory.Results;
 using Beskar.Storage.Contracts.Enums;
 using Beskar.Storage.Contracts.Interfaces;
 using Beskar.Storage.Contracts.Models;
 using Beskar.Storage.Contracts.Primitives;
+using Beskar.Storage.Security;
 
 namespace Beskar.Storage.Mime;
 
@@ -103,6 +105,13 @@ public sealed class MagicMimeInspector : IMimeInspector
       BlobKey key,
       string? declaredContentType)
    {
+      if (declaredContentType is not null && !StorageHeaderSanitizer.IsSafeOptionalContentType(declaredContentType))
+      {
+         return new(StorageError.InvalidArgument(
+            "Declared Content-Type is malformed or contains invalid header characters.",
+            key: key.Value));
+      }
+
       var detected = Inspect(headerBytes, key.AsSpan());
       var normalizedDeclared = NormalizeMimeType(declaredContentType);
 
@@ -128,7 +137,7 @@ public sealed class MagicMimeInspector : IMimeInspector
 
          if (!keyExtension.IsEmpty
             && TryMapExtension(keyExtension, out var extMime, out _, out _)
-            && !AreCompatibleMimeTypes(detected.MimeType, extMime))
+            && !AreCompatibleMimeTypes(detected.MimeType, NormalizeMimeType(extMime) ?? extMime))
          {
             return new(StorageError.MimeMismatch(
                $"File extension '{keyExtension.ToString()}' implies '{extMime}' but magic bytes detected '{detected.MimeType}'.",
@@ -141,7 +150,7 @@ public sealed class MagicMimeInspector : IMimeInspector
 
          if (!keyExtension.IsEmpty
             && TryMapExtension(keyExtension, out var extMime, out _, out _)
-            && RequiresMagicByteSignature(extMime))
+            && RequiresMagicByteSignature(NormalizeMimeType(extMime) ?? extMime))
          {
             return new(StorageError.MimeMismatch(
                $"File extension '{keyExtension.ToString()}' requires valid '{extMime}' magic bytes, which were not present in the payload.",
@@ -159,15 +168,18 @@ public sealed class MagicMimeInspector : IMimeInspector
       var effectiveMime = detected.IsVerifiedByMagicBytes
          ? detected.MimeType
          : normalizedDeclared ?? detected.MimeType;
+      var normalizedEffective = NormalizeMimeType(effectiveMime) ?? effectiveMime;
 
-      if (_policy.BlockDangerousActiveWebContent && IsActiveWebMime(effectiveMime))
+      if (_policy.BlockDangerousActiveWebContent
+         && (IsActiveWebMime(normalizedEffective)
+            || (string.Equals(normalizedEffective, "image/svg+xml", StringComparison.OrdinalIgnoreCase) && !detected.IsVerifiedByMagicBytes)))
       {
          return new(StorageError.DisallowedContentType(
-            $"Active web content type '{effectiveMime}' is blocked by MIME policy.",
+            $"Active web content type '{normalizedEffective}' is blocked by MIME policy.",
             key: key.Value));
       }
 
-      if (!_policy.AllowUnknownBinary && string.Equals(effectiveMime, "application/octet-stream", StringComparison.OrdinalIgnoreCase))
+      if (!_policy.AllowUnknownBinary && string.Equals(normalizedEffective, "application/octet-stream", StringComparison.OrdinalIgnoreCase))
       {
          return new(StorageError.DisallowedContentType(
             "Unrecognized binary payloads (application/octet-stream) are blocked by MIME policy.",
@@ -176,10 +188,10 @@ public sealed class MagicMimeInspector : IMimeInspector
 
       for (var i = 0; i < _policy.DeniedMimeTypes.Count; i++)
       {
-         if (MimePolicy.MatchesPattern(effectiveMime, _policy.DeniedMimeTypes[i]))
+         if (MimePolicy.MatchesPattern(normalizedEffective, _policy.DeniedMimeTypes[i]))
          {
             return new(StorageError.DisallowedContentType(
-               $"Content type '{effectiveMime}' is denied by MIME policy.",
+               $"Content type '{normalizedEffective}' is denied by MIME policy.",
                key: key.Value));
          }
       }
@@ -190,7 +202,7 @@ public sealed class MagicMimeInspector : IMimeInspector
 
          for (var i = 0; i < _policy.AllowedMimeTypes.Count; i++)
          {
-            if (MimePolicy.MatchesPattern(effectiveMime, _policy.AllowedMimeTypes[i]))
+            if (MimePolicy.MatchesPattern(normalizedEffective, _policy.AllowedMimeTypes[i]))
             {
                matched = true;
                break;
@@ -200,7 +212,7 @@ public sealed class MagicMimeInspector : IMimeInspector
          if (!matched)
          {
             return new(StorageError.DisallowedContentType(
-               $"Content type '{effectiveMime}' is not permitted by the configured allowlist.",
+               $"Content type '{normalizedEffective}' is not permitted by the configured allowlist.",
                key: key.Value));
          }
       }
@@ -212,10 +224,10 @@ public sealed class MagicMimeInspector : IMimeInspector
       return new(finalResult);
    }
 
-   /// <summary>Normalizes a MIME content-type header by stripping parameters such as <c>; charset=utf-8</c>.</summary>
+   /// <summary>Normalizes a MIME content-type header by validating RFC 9110 tokens and stripping parameters such as <c>; charset=utf-8</c>.</summary>
    public static string? NormalizeMimeType(string? contentType)
    {
-      if (string.IsNullOrWhiteSpace(contentType))
+      if (string.IsNullOrWhiteSpace(contentType) || !StorageHeaderSanitizer.IsSafeOptionalContentType(contentType))
       {
          return null;
       }
@@ -234,6 +246,29 @@ public sealed class MagicMimeInspector : IMimeInspector
       }
 
       return span.ToString().ToLowerInvariant();
+   }
+
+   /// <summary>Returns <see langword="true"/> when a MIME type requires an isolating sandbox <c>Content-Security-Policy</c> header when served inline.</summary>
+   public static bool RequiresSandboxCsp(string? contentType)
+   {
+      var normalized = NormalizeMimeType(contentType);
+
+      if (normalized is null)
+      {
+         return false;
+      }
+
+      return string.Equals(normalized, "text/html", StringComparison.OrdinalIgnoreCase)
+         || string.Equals(normalized, "image/svg+xml", StringComparison.OrdinalIgnoreCase)
+         || string.Equals(normalized, "application/xml", StringComparison.OrdinalIgnoreCase)
+         || string.Equals(normalized, "text/xml", StringComparison.OrdinalIgnoreCase)
+         || string.Equals(normalized, "text/xsl", StringComparison.OrdinalIgnoreCase)
+         || string.Equals(normalized, "application/xhtml+xml", StringComparison.OrdinalIgnoreCase)
+         || string.Equals(normalized, "text/javascript", StringComparison.OrdinalIgnoreCase)
+         || string.Equals(normalized, "application/javascript", StringComparison.OrdinalIgnoreCase)
+         || string.Equals(normalized, "application/x-javascript", StringComparison.OrdinalIgnoreCase)
+         || string.Equals(normalized, "text/ecmascript", StringComparison.OrdinalIgnoreCase)
+         || normalized.EndsWith("+xml", StringComparison.OrdinalIgnoreCase);
    }
 
    /// <summary>Maps a file extension to its standard MIME content type.</summary>
@@ -491,15 +526,55 @@ public sealed class MagicMimeInspector : IMimeInspector
 
    private static bool TryDetectTextSignature(ReadOnlySpan<byte> rawBytes, ReadOnlySpan<char> fileNameOrKey, [NotNullWhen(true)] out MimeDetectionResult? result)
    {
+      if (TryDecodeUtf16ToUtf8(rawBytes, out var decodedOwner, out var decodedLength))
+      {
+         using (decodedOwner)
+         {
+            return TryDetectUtf8TextSignature(decodedOwner.Span[..decodedLength], rawBytes.Length, fileNameOrKey, out result);
+         }
+      }
+
+      return TryDetectUtf8TextSignature(rawBytes, rawBytes.Length, fileNameOrKey, out result);
+   }
+
+   private static bool TryDetectUtf8TextSignature(
+      ReadOnlySpan<byte> rawBytes,
+      int originalLength,
+      ReadOnlySpan<char> fileNameOrKey,
+      [NotNullWhen(true)] out MimeDetectionResult? result)
+   {
+      var ext = ExtractExtension(fileNameOrKey);
       var bytes = SkipUtf8BomAndWhitespace(rawBytes);
 
-      if (bytes.IsEmpty || !LooksLikeText(bytes))
+      if (bytes.IsEmpty)
+      {
+         if (originalLength >= RecommendedHeaderBytes
+            && (ext.Equals(".svg", StringComparison.OrdinalIgnoreCase)
+               || ext.Equals(".xml", StringComparison.OrdinalIgnoreCase)
+               || ext.Equals(".html", StringComparison.OrdinalIgnoreCase)
+               || ext.Equals(".htm", StringComparison.OrdinalIgnoreCase)))
+         {
+            result = ext.Equals(".svg", StringComparison.OrdinalIgnoreCase) ? ResultSvgDangerous : ResultHtmlDangerous;
+            return true;
+         }
+
+         result = null;
+         return false;
+      }
+
+      if (!LooksLikeText(bytes))
       {
          result = null;
          return false;
       }
 
-      var markupStart = SkipLeadingMarkupComments(bytes);
+      var markupStart = SkipLeadingMarkupProlog(bytes, out var sawDoctype, out var sawXmlPi, out var sawXmlStylesheet, out var sawUnclosedComment);
+
+      if (sawUnclosedComment && (ext.Equals(".svg", StringComparison.OrdinalIgnoreCase) || ContainsAsciiIgnoreCase(bytes, "<svg"u8)))
+      {
+         result = ResultSvgDangerous;
+         return true;
+      }
 
       if (StartsWithAsciiIgnoreCase(markupStart, "<!doctype html"u8)
          || StartsWithAsciiIgnoreCase(markupStart, "<html"u8)
@@ -515,28 +590,52 @@ public sealed class MagicMimeInspector : IMimeInspector
          return true;
       }
 
-      if (StartsWithAsciiIgnoreCase(markupStart, "<svg"u8)
-         || (StartsWithAsciiIgnoreCase(markupStart, "<?xml"u8) && ContainsAsciiIgnoreCase(bytes, "<svg"u8)))
+      var isSvg = StartsWithAsciiIgnoreCase(markupStart, "<svg"u8)
+         || ((sawXmlPi || sawDoctype || ext.Equals(".svg", StringComparison.OrdinalIgnoreCase))
+            && ContainsAsciiIgnoreCase(bytes, "<svg"u8));
+
+      if (isSvg)
       {
-         result = ContainsDangerousSvgContent(bytes) ? ResultSvgDangerous : ResultSvgSafe;
+         var isDangerousSvg = sawDoctype
+            || sawXmlStylesheet
+            || sawUnclosedComment
+            || !IsSvgRootClosed(bytes)
+            || ContainsDangerousSvgContent(bytes);
+
+         result = isDangerousSvg ? ResultSvgDangerous : ResultSvgSafe;
          return true;
       }
 
-      if (StartsWithAsciiIgnoreCase(markupStart, "<?xml"u8))
+      if (sawXmlPi || sawXmlStylesheet || StartsWithAsciiIgnoreCase(markupStart, "<?xml"u8))
       {
-         var isDangerousXml = ContainsAsciiIgnoreCase(bytes, "<!entity"u8)
+         var isDangerousXml = sawDoctype
+            || sawXmlStylesheet
+            || ContainsAsciiIgnoreCase(bytes, "<!entity"u8)
+            || ContainsAsciiIgnoreCase(bytes, "<!doctype"u8)
+            || ContainsAsciiIgnoreCase(bytes, "<?xml-stylesheet"u8)
             || ContainsAsciiIgnoreCase(bytes, "<script"u8)
+            || ContainsNamespacedTag(bytes, "script"u8)
             || ContainsAsciiIgnoreCase(bytes, "http://www.w3.org/1999/xhtml"u8);
 
          result = isDangerousXml ? ResultXmlDangerous : ResultXmlSafe;
          return true;
       }
 
-      var ext = ExtractExtension(fileNameOrKey);
+      if (sawDoctype)
+      {
+         result = ResultHtmlDangerous;
+         return true;
+      }
 
       if (!ext.IsEmpty && TryMapExtension(ext, out var extMime, out var extCat, out var dangerous)
          && (extCat == MimeCategory.Text || string.Equals(extMime, "image/svg+xml", StringComparison.OrdinalIgnoreCase)))
       {
+         if (string.Equals(extMime, "image/svg+xml", StringComparison.OrdinalIgnoreCase))
+         {
+            result = ResultSvgDangerous;
+            return true;
+         }
+
          result = new(extMime, ext.ToString().ToLowerInvariant(), extCat, IsVerifiedByMagicBytes: false, dangerous);
          return true;
       }
@@ -548,6 +647,60 @@ public sealed class MagicMimeInspector : IMimeInspector
       }
 
       result = ResultTextUnverified;
+      return true;
+   }
+
+   private static bool TryDecodeUtf16ToUtf8(ReadOnlySpan<byte> rawBytes, out SpanOwner<byte> utf8Owner, out int utf8Length)
+   {
+      utf8Owner = default;
+      utf8Length = 0;
+
+      if (rawBytes.Length < 4)
+      {
+         return false;
+      }
+
+      Encoding? encoding = null;
+      var start = 0;
+
+      if (rawBytes[0] == 0xFF && rawBytes[1] == 0xFE)
+      {
+         encoding = Encoding.Unicode;
+         start = 2;
+      }
+      else if (rawBytes[0] == 0xFE && rawBytes[1] == 0xFF)
+      {
+         encoding = Encoding.BigEndianUnicode;
+         start = 2;
+      }
+      else if (rawBytes[0] == (byte)'<' && rawBytes[1] == 0 && rawBytes[2] != 0 && rawBytes[3] == 0)
+      {
+         encoding = Encoding.Unicode;
+      }
+      else if (rawBytes[0] == 0 && rawBytes[1] == (byte)'<' && rawBytes[2] == 0 && rawBytes[3] != 0)
+      {
+         encoding = Encoding.BigEndianUnicode;
+      }
+
+      if (encoding is null)
+      {
+         return false;
+      }
+
+      var payloadLen = (rawBytes.Length - start) & ~1;
+
+      if (payloadLen <= 0)
+      {
+         return false;
+      }
+
+      var payload = rawBytes.Slice(start, payloadLen);
+      var charCount = encoding.GetCharCount(payload);
+      using var charOwner = new SpanOwner<char>(charCount, clearArray: false);
+      var actualChars = encoding.GetChars(payload, charOwner.Span);
+      var maxUtf8 = Encoding.UTF8.GetMaxByteCount(actualChars);
+      utf8Owner = new SpanOwner<byte>(maxUtf8, clearArray: false);
+      utf8Length = Encoding.UTF8.GetBytes(charOwner.Span[..actualChars], utf8Owner.Span);
       return true;
    }
 
@@ -698,41 +851,222 @@ public sealed class MagicMimeInspector : IMimeInspector
       return bitrateIndex is not (0 or 15) && sampleRateIndex != 3;
    }
 
-   private static ReadOnlySpan<byte> SkipLeadingMarkupComments(ReadOnlySpan<byte> bytes)
+   private static ReadOnlySpan<byte> SkipLeadingMarkupProlog(
+      ReadOnlySpan<byte> bytes,
+      out bool sawDoctype,
+      out bool sawXmlPi,
+      out bool sawXmlStylesheet,
+      out bool sawUnclosedComment)
    {
+      sawDoctype = false;
+      sawXmlPi = false;
+      sawXmlStylesheet = false;
+      sawUnclosedComment = false;
+
       var current = bytes;
 
-      while (current.Length >= 4 && current[0] == '<' && current[1] == '!' && current[2] == '-' && current[3] == '-')
+      while (!current.IsEmpty)
       {
-         var endIdx = current[4..].IndexOf("-->"u8);
-
-         if (endIdx < 0)
+         if (current.Length >= 4 && current[0] == '<' && current[1] == '!' && current[2] == '-' && current[3] == '-')
          {
-            break;
+            var endIdx = current[4..].IndexOf("-->"u8);
+
+            if (endIdx < 0)
+            {
+               sawUnclosedComment = true;
+               break;
+            }
+
+            current = SkipUtf8BomAndWhitespace(current[(4 + endIdx + 3)..]);
+            continue;
          }
 
-         current = SkipUtf8BomAndWhitespace(current[(4 + endIdx + 3)..]);
+         if (current.Length >= 2 && current[0] == '<' && current[1] == '?')
+         {
+            if (StartsWithAsciiIgnoreCase(current, "<?xml-stylesheet"u8))
+            {
+               sawXmlStylesheet = true;
+            }
+            else if (StartsWithAsciiIgnoreCase(current, "<?xml"u8))
+            {
+               sawXmlPi = true;
+            }
+
+            var endIdx = current[2..].IndexOf("?>"u8);
+
+            if (endIdx < 0)
+            {
+               sawUnclosedComment = true;
+               break;
+            }
+
+            current = SkipUtf8BomAndWhitespace(current[(2 + endIdx + 2)..]);
+            continue;
+         }
+
+         if (StartsWithAsciiIgnoreCase(current, "<!doctype"u8))
+         {
+            if (StartsWithAsciiIgnoreCase(current, "<!doctype html"u8))
+            {
+               break;
+            }
+
+            sawDoctype = true;
+            var endIdx = FindDoctypeEnd(current);
+
+            if (endIdx < 0)
+            {
+               sawUnclosedComment = true;
+               break;
+            }
+
+            current = SkipUtf8BomAndWhitespace(current[(endIdx + 1)..]);
+            continue;
+         }
+
+         break;
       }
 
       return current;
    }
 
+   private static int FindDoctypeEnd(ReadOnlySpan<byte> span)
+   {
+      var bracketDepth = 0;
+
+      for (var i = 0; i < span.Length; i++)
+      {
+         var b = span[i];
+
+         if (b == (byte)'[')
+         {
+            bracketDepth++;
+         }
+         else if (b == (byte)']' && bracketDepth > 0)
+         {
+            bracketDepth--;
+         }
+         else if (b == (byte)'>' && bracketDepth == 0)
+         {
+            return i;
+         }
+      }
+
+      return -1;
+   }
+
+   private static bool IsSvgRootClosed(ReadOnlySpan<byte> bytes)
+   {
+      if (ContainsAsciiIgnoreCase(bytes, "</svg"u8))
+      {
+         return true;
+      }
+
+      var openIdx = FindAsciiIgnoreCase(bytes, "<svg"u8);
+
+      if (openIdx < 0)
+      {
+         return false;
+      }
+
+      var closeGt = bytes[openIdx..].IndexOf((byte)'>');
+      return closeGt > 1 && bytes[openIdx + closeGt - 1] == (byte)'/';
+   }
+
+   private static int FindAsciiIgnoreCase(ReadOnlySpan<byte> haystack, ReadOnlySpan<byte> needle)
+   {
+      if (needle.IsEmpty || haystack.Length < needle.Length)
+      {
+         return -1;
+      }
+
+      var first = ToLowerAscii(needle[0]);
+      var lastStart = haystack.Length - needle.Length;
+
+      for (var i = 0; i <= lastStart; i++)
+      {
+         if (ToLowerAscii(haystack[i]) != first)
+         {
+            continue;
+         }
+
+         var matched = true;
+
+         for (var j = 1; j < needle.Length; j++)
+         {
+            if (ToLowerAscii(haystack[i + j]) != ToLowerAscii(needle[j]))
+            {
+               matched = false;
+               break;
+            }
+         }
+
+         if (matched)
+         {
+            return i;
+         }
+      }
+
+      return -1;
+   }
+
+   private static bool ContainsNamespacedTag(ReadOnlySpan<byte> bytes, ReadOnlySpan<byte> localName)
+   {
+      for (var i = 0; i < bytes.Length - localName.Length - 2; i++)
+      {
+         if (bytes[i] != (byte)'<')
+         {
+            continue;
+         }
+
+         var j = i + 1;
+
+         while (j < bytes.Length && (IsAsciiLetter(bytes[j]) || (bytes[j] >= (byte)'0' && bytes[j] <= (byte)'9') || bytes[j] is (byte)'_' or (byte)'-' or (byte)'.'))
+         {
+            j++;
+         }
+
+         if (j > i + 1 && j < bytes.Length && bytes[j] == (byte)':')
+         {
+            var afterColon = bytes[(j + 1)..];
+
+            if (StartsWithAsciiIgnoreCase(afterColon, localName))
+            {
+               return true;
+            }
+         }
+      }
+
+      return false;
+   }
+
    private static bool ContainsDangerousSvgContent(ReadOnlySpan<byte> bytes)
    {
       if (ContainsAsciiIgnoreCase(bytes, "<script"u8)
+         || ContainsNamespacedTag(bytes, "script"u8)
+         || ContainsAsciiIgnoreCase(bytes, "http://www.w3.org/1999/xhtml"u8)
          || ContainsAsciiIgnoreCase(bytes, "javascript:"u8)
          || ContainsAsciiIgnoreCase(bytes, "vbscript:"u8)
          || ContainsAsciiIgnoreCase(bytes, "data:text/html"u8)
          || ContainsAsciiIgnoreCase(bytes, "data:image/svg"u8)
+         || ContainsAsciiIgnoreCase(bytes, "&#"u8)
          || ContainsAsciiIgnoreCase(bytes, "<foreignobject"u8)
+         || ContainsNamespacedTag(bytes, "foreignobject"u8)
          || ContainsAsciiIgnoreCase(bytes, "<iframe"u8)
+         || ContainsNamespacedTag(bytes, "iframe"u8)
          || ContainsAsciiIgnoreCase(bytes, "<object"u8)
+         || ContainsNamespacedTag(bytes, "object"u8)
          || ContainsAsciiIgnoreCase(bytes, "<embed"u8)
+         || ContainsNamespacedTag(bytes, "embed"u8)
          || ContainsAsciiIgnoreCase(bytes, "<animate"u8)
+         || ContainsNamespacedTag(bytes, "animate"u8)
          || ContainsAsciiIgnoreCase(bytes, "<set"u8)
+         || ContainsNamespacedTag(bytes, "set"u8)
          || ContainsAsciiIgnoreCase(bytes, "<use"u8)
+         || ContainsNamespacedTag(bytes, "use"u8)
          || ContainsAsciiIgnoreCase(bytes, "<!entity"u8)
-         || ContainsAsciiIgnoreCase(bytes, "<!doctype"u8))
+         || ContainsAsciiIgnoreCase(bytes, "<!doctype"u8)
+         || ContainsAsciiIgnoreCase(bytes, "<?xml-stylesheet"u8))
       {
          return true;
       }
@@ -799,8 +1133,22 @@ public sealed class MagicMimeInspector : IMimeInspector
       };
 
    private static bool IsActiveWebMime(string mime)
-      => string.Equals(mime, "text/html", StringComparison.OrdinalIgnoreCase)
-         || string.Equals(mime, "application/xhtml+xml", StringComparison.OrdinalIgnoreCase);
+   {
+      if (string.Equals(mime, "text/html", StringComparison.OrdinalIgnoreCase)
+         || string.Equals(mime, "application/xhtml+xml", StringComparison.OrdinalIgnoreCase)
+         || string.Equals(mime, "application/mathml+xml", StringComparison.OrdinalIgnoreCase)
+         || string.Equals(mime, "application/rdf+xml", StringComparison.OrdinalIgnoreCase)
+         || string.Equals(mime, "application/atom+xml", StringComparison.OrdinalIgnoreCase)
+         || string.Equals(mime, "application/rss+xml", StringComparison.OrdinalIgnoreCase)
+         || string.Equals(mime, "application/xslt+xml", StringComparison.OrdinalIgnoreCase)
+         || string.Equals(mime, "text/xsl", StringComparison.OrdinalIgnoreCase))
+      {
+         return true;
+      }
+
+      return mime.EndsWith("+xml", StringComparison.OrdinalIgnoreCase)
+         && !string.Equals(mime, "image/svg+xml", StringComparison.OrdinalIgnoreCase);
+   }
 
    private static bool AreCompatibleMimeTypes(string detected, string other)
    {

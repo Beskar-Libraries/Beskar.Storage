@@ -29,9 +29,27 @@ public sealed class MimePolicy
    /// <summary>Gets or sets a value indicating whether unknown binary payloads (<c>application/octet-stream</c>) are allowed.</summary>
    public bool AllowUnknownBinary { get; init; } = true;
 
-   /// <summary>Determines whether <paramref name="mimeType"/> satisfies a pattern such as <c>image/*</c> or exact match.</summary>
+   /// <summary>Determines whether <paramref name="mimeType"/> satisfies a pattern such as <c>image/*</c> or exact match, ignoring MIME parameters.</summary>
    public static bool MatchesPattern(ReadOnlySpan<char> mimeType, ReadOnlySpan<char> pattern)
    {
+      var mimeSemi = mimeType.IndexOf(';');
+
+      if (mimeSemi >= 0)
+      {
+         mimeType = mimeType[..mimeSemi];
+      }
+
+      mimeType = mimeType.Trim();
+
+      var patSemi = pattern.IndexOf(';');
+
+      if (patSemi >= 0)
+      {
+         pattern = pattern[..patSemi];
+      }
+
+      pattern = pattern.Trim();
+
       if (pattern is "*" || pattern is "*/*")
       {
          return true;
@@ -46,5 +64,26 @@ public sealed class MimePolicy
       }
 
       return mimeType.Equals(pattern, StringComparison.OrdinalIgnoreCase);
+   }
+
+   /// <summary>Returns <see langword="true"/> when <paramref name="allowedMimeTypes"/> is null/empty or contains a pattern matching <paramref name="contentType"/>.</summary>
+   public static bool IsAllowedByList(string contentType, IReadOnlyList<string>? allowedMimeTypes)
+   {
+      if (allowedMimeTypes is null || allowedMimeTypes.Count == 0)
+      {
+         return true;
+      }
+
+      var mimeSpan = contentType.AsSpan();
+
+      for (var i = 0; i < allowedMimeTypes.Count; i++)
+      {
+         if (MatchesPattern(mimeSpan, allowedMimeTypes[i].AsSpan()))
+         {
+            return true;
+         }
+      }
+
+      return false;
    }
 }

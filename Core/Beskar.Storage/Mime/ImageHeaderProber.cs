@@ -159,7 +159,7 @@ public static class ImageHeaderProber
    {
       result = null;
 
-      if (data.Length < 30
+      if (data.Length < 25
          || !data[..4].SequenceEqual("RIFF"u8)
          || !data[8..12].SequenceEqual("WEBP"u8))
       {
@@ -233,21 +233,159 @@ public static class ImageHeaderProber
          return false;
       }
 
-      var ispeIndex = data.IndexOf("ispe"u8);
+      var maxWidth = 0;
+      var maxHeight = 0;
+      var offset = 0;
 
-      if (ispeIndex >= 4 && ispeIndex + 16 <= data.Length)
+      while (TryReadIsoBox(data, offset, out var boxType, out var payloadStart, out var boxEnd))
       {
-         var width = BinaryPrimitives.ReadInt32BigEndian(data.Slice(ispeIndex + 8, 4));
-         var height = BinaryPrimitives.ReadInt32BigEndian(data.Slice(ispeIndex + 12, 4));
-
-         if (width > 0 && height > 0)
+         if (boxType.SequenceEqual("meta"u8) && boxEnd - payloadStart >= 4)
          {
-            result = new ImageProbeResult(ImageOutputFormat.Avif, "image/avif", width, height, HasAlpha: true);
-            return true;
+            ScanMetaBoxForIspe(data[..boxEnd], payloadStart + 4, ref maxWidth, ref maxHeight);
          }
+
+         if (boxEnd <= offset)
+         {
+            break;
+         }
+
+         offset = boxEnd;
+      }
+
+      if (maxWidth > 0 && maxHeight > 0)
+      {
+         result = new ImageProbeResult(ImageOutputFormat.Avif, "image/avif", maxWidth, maxHeight, HasAlpha: true);
+         return true;
       }
 
       return false;
+   }
+
+   private static void ScanMetaBoxForIspe(ReadOnlySpan<byte> metaSlice, int childOffset, ref int maxWidth, ref int maxHeight)
+   {
+      var offset = childOffset;
+
+      while (TryReadIsoBox(metaSlice, offset, out var boxType, out var payloadStart, out var boxEnd))
+      {
+         if (boxType.SequenceEqual("iprp"u8))
+         {
+            ScanIprpBoxForIspe(metaSlice[..boxEnd], payloadStart, ref maxWidth, ref maxHeight);
+         }
+
+         if (boxEnd <= offset)
+         {
+            break;
+         }
+
+         offset = boxEnd;
+      }
+   }
+
+   private static void ScanIprpBoxForIspe(ReadOnlySpan<byte> iprpSlice, int childOffset, ref int maxWidth, ref int maxHeight)
+   {
+      var offset = childOffset;
+
+      while (TryReadIsoBox(iprpSlice, offset, out var boxType, out var payloadStart, out var boxEnd))
+      {
+         if (boxType.SequenceEqual("ipco"u8))
+         {
+            ScanIpcoBoxForIspe(iprpSlice[..boxEnd], payloadStart, ref maxWidth, ref maxHeight);
+         }
+
+         if (boxEnd <= offset)
+         {
+            break;
+         }
+
+         offset = boxEnd;
+      }
+   }
+
+   private static void ScanIpcoBoxForIspe(ReadOnlySpan<byte> ipcoSlice, int childOffset, ref int maxWidth, ref int maxHeight)
+   {
+      var offset = childOffset;
+
+      while (TryReadIsoBox(ipcoSlice, offset, out var boxType, out var payloadStart, out var boxEnd))
+      {
+         if (boxType.SequenceEqual("ispe"u8) && boxEnd - payloadStart >= 12)
+         {
+            var width = BinaryPrimitives.ReadInt32BigEndian(ipcoSlice.Slice(payloadStart + 4, 4));
+            var height = BinaryPrimitives.ReadInt32BigEndian(ipcoSlice.Slice(payloadStart + 8, 4));
+
+            if (width > 0 && height > 0)
+            {
+               if ((long)width * height > (long)maxWidth * maxHeight)
+               {
+                  maxWidth = width;
+                  maxHeight = height;
+               }
+            }
+         }
+
+         if (boxEnd <= offset)
+         {
+            break;
+         }
+
+         offset = boxEnd;
+      }
+   }
+
+   private static bool TryReadIsoBox(
+      ReadOnlySpan<byte> data,
+      int offset,
+      out ReadOnlySpan<byte> boxType,
+      out int payloadStart,
+      out int boxEnd)
+   {
+      boxType = default;
+      payloadStart = 0;
+      boxEnd = 0;
+
+      if (offset < 0 || offset + 8 > data.Length)
+      {
+         return false;
+      }
+
+      var size32 = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(offset, 4));
+      boxType = data.Slice(offset + 4, 4);
+      long boxSize;
+
+      if (size32 == 1)
+      {
+         if (offset + 16 > data.Length)
+         {
+            return false;
+         }
+
+         var size64 = BinaryPrimitives.ReadUInt64BigEndian(data.Slice(offset + 8, 8));
+
+         if (size64 < 16 || size64 > (ulong)(data.Length - offset))
+         {
+            return false;
+         }
+
+         boxSize = (long)size64;
+         payloadStart = offset + 16;
+      }
+      else if (size32 == 0)
+      {
+         boxSize = data.Length - offset;
+         payloadStart = offset + 8;
+      }
+      else
+      {
+         if (size32 < 8 || size32 > (uint)(data.Length - offset))
+         {
+            return false;
+         }
+
+         boxSize = size32;
+         payloadStart = offset + 8;
+      }
+
+      boxEnd = offset + (int)boxSize;
+      return boxEnd > payloadStart || boxEnd == offset + 8;
    }
 
    private static bool TryProbeBmp(ReadOnlySpan<byte> data, [NotNullWhen(true)] out ImageProbeResult? result)
