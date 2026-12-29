@@ -2,7 +2,7 @@
 
    <PropertyGroup>
       <Title>Beskar.Storage.AspNetCore</Title>
-      <Description>Configurable ASP.NET Core plugin for Beskar.Storage: immutable Brotli/Zstd static asset serving, responsive media endpoints, multi-store REST API, full S3 SigV4 gateway (with aws-chunked streaming and flexible checksums), health probes, maintenance sweeper, and self-hosted Media Studio UI.</Description>
+      <Description>Configurable ASP.NET Core plugin for Beskar.Storage: immutable Brotli/Zstd static asset serving, responsive media endpoints, 1-liner blob streaming helpers, multi-store REST API, full S3 SigV4 gateway (with aws-chunked streaming and flexible checksums), health probes, and maintenance sweeper.</Description>
       <IsPackable>true</IsPackable>
       <GenerateDocumentationFile>true</GenerateDocumentationFile>
       <IsAotCompatible>true</IsAotCompatible>
@@ -16,10 +16,6 @@
    <ItemGroup>
       <ProjectReference Include="..\..\Core\Beskar.Storage.Contracts\Beskar.Storage.Contracts.csproj" />
       <ProjectReference Include="..\..\Core\Beskar.Storage\Beskar.Storage.csproj" PrivateAssets="none" />
-   </ItemGroup>
-
-   <ItemGroup>
-      <EmbeddedResource Include="Studio\wwwroot\**\*.*" LogicalName="Beskar.Storage.Studio.%(RecursiveDir)%(Filename)%(Extension)" />
    </ItemGroup>
 
 </Project>
