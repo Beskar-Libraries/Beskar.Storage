@@ -70,7 +70,7 @@ public sealed class BeskarStorageBuilder
       ArgumentNullException.ThrowIfNull(factory);
       _storeFactories.Add(factory);
 
-      if (isDefault && !string.IsNullOrWhiteSpace(defaultNameHint))
+      if ((isDefault || _defaultStoreName is null) && !string.IsNullOrWhiteSpace(defaultNameHint))
       {
          _defaultStoreName = defaultNameHint;
       }
