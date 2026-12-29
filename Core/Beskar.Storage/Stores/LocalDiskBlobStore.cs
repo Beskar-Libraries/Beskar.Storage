@@ -151,7 +151,7 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
          using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
          using var copyOwner = new MemoryOwner<byte>(65536, clearArray: false);
 
-         await using (var fs = new FileStream(tempDataPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, FileOptions.Asynchronous | FileOptions.SequentialScan))
+         await using (var fs = new FileStream(tempDataPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize: 0, FileOptions.Asynchronous | FileOptions.SequentialScan))
          {
             while (true)
             {
@@ -360,12 +360,13 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
 
       try
       {
+         var readBufferSize = (int)Math.Clamp(length, 4096, 65536);
          var fs = new FileStream(
             dataPath,
             FileMode.Open,
             FileAccess.Read,
             FileShare.Read | FileShare.Delete,
-            65536,
+            readBufferSize,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
 
          if (start > 0)
@@ -817,7 +818,7 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
          using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
          using var bufferOwner = new MemoryOwner<byte>(65536, clearArray: false);
 
-         await using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, FileOptions.Asynchronous | FileOptions.SequentialScan))
+         await using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize: 0, FileOptions.Asynchronous | FileOptions.SequentialScan))
          {
             while (true)
             {
@@ -1203,7 +1204,7 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
    {
       var bytes = LocalDiskMetadataSerializer.Serialize(metadata, dataFileName);
 
-      await using (var fs = new FileStream(tempMetaPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.Asynchronous))
+      await using (var fs = new FileStream(tempMetaPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize: 0, FileOptions.Asynchronous))
       {
          await fs.WriteAsync(bytes, ct).ConfigureAwait(false);
 

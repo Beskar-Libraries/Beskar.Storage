@@ -17,6 +17,16 @@
    <Folder Name="/Documentation/">
       <File Path="Documentation/README.md" />
    </Folder>
+   <Folder Name="/Documentation/Core/">
+      <File Path="Documentation/Core/Stores-And-Routing.md" />
+      <File Path="Documentation/Core/Static-Assets-And-Media.md" />
+      <File Path="Documentation/Core/Source-Generator-And-Security.md" />
+   </Folder>
+   <Folder Name="/Documentation/Adapters/">
+      <File Path="Documentation/Adapters/AspNetCore.md" />
+      <File Path="Documentation/Adapters/Databases.md" />
+      <File Path="Documentation/Adapters/Audit-And-Leases.md" />
+   </Folder>
    <Folder Name="/Core/">
       <Project Path="Core/Beskar.Storage.Contracts/Beskar.Storage.Contracts.csproj" />
       <Project Path="Core/Beskar.Storage/Beskar.Storage.csproj" />
