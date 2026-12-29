@@ -108,17 +108,7 @@ internal static class S3GatewayEndpoints
 
          if (HttpMethods.IsPost(ctx.Request.Method))
          {
-            var wireBytes = await TryReadBoundedBodyAsync(ctx.Request.Body, options.MaxRequestBodyBytes, ctx.RequestAborted).ConfigureAwait(false);
-
-            if (wireBytes is null)
-            {
-               await WriteS3ErrorAsync(ctx, StatusCodes.Status413PayloadTooLarge, "EntityTooLarge", "Request body exceeds S3 gateway maximum limit.").ConfigureAwait(false);
-               return;
-            }
-
-            var declaredSha = ResolveDeclaredPayloadSha(ctx, wireBytes.Length > 0);
-
-            if (!TryAuthenticate(ctx, credentialEntries, options, declaredSha, out var postCred, out var postSigner, out var postVerified))
+            if (!TryAuthenticateBeforeBodyRead(ctx, credentialEntries, options, out var declaredSha, out var postCred, out var postSigner, out var postVerified))
             {
                await WriteS3ErrorAsync(ctx, StatusCodes.Status403Forbidden, "SignatureDoesNotMatch", "The request signature does not match.").ConfigureAwait(false);
                return;
@@ -129,16 +119,6 @@ internal static class S3GatewayEndpoints
                await WriteS3ErrorAsync(ctx, StatusCodes.Status403Forbidden, "AccessDenied", "Access Denied.").ConfigureAwait(false);
                return;
             }
-
-            var bodyOutcome = UnwrapAndVerifyBody(ctx, wireBytes, declaredSha, options.MaxRequestBodyBytes, postSigner, postVerified);
-
-            if (!bodyOutcome.IsSuccess)
-            {
-               await WriteS3ErrorAsync(ctx, bodyOutcome.ErrorStatusCode, bodyOutcome.ErrorCode ?? "InvalidRequest", bodyOutcome.ErrorMessage ?? "Invalid request body.").ConfigureAwait(false);
-               return;
-            }
-
-            var bodyBytes = bodyOutcome.Payload;
 
             if (!ctx.Request.Query.ContainsKey("delete"))
             {
@@ -153,6 +133,30 @@ internal static class S3GatewayEndpoints
                await WriteS3ErrorAsync(ctx, StatusCodes.Status404NotFound, "NoSuchBucket", $"Bucket '{bucket}' does not exist.").ConfigureAwait(false);
                return;
             }
+
+            if (ctx.Request.ContentLength is not null && ctx.Request.ContentLength.Value > options.MaxRequestBodyBytes)
+            {
+               await WriteS3ErrorAsync(ctx, StatusCodes.Status413PayloadTooLarge, "EntityTooLarge", "Request body exceeds S3 gateway maximum limit.").ConfigureAwait(false);
+               return;
+            }
+
+            var wireBytes = await TryReadBoundedBodyAsync(ctx.Request.Body, options.MaxRequestBodyBytes, ctx.RequestAborted).ConfigureAwait(false);
+
+            if (wireBytes is null)
+            {
+               await WriteS3ErrorAsync(ctx, StatusCodes.Status413PayloadTooLarge, "EntityTooLarge", "Request body exceeds S3 gateway maximum limit.").ConfigureAwait(false);
+               return;
+            }
+
+            var bodyOutcome = UnwrapAndVerifyBody(ctx, wireBytes, declaredSha, options.MaxRequestBodyBytes, postSigner, postVerified);
+
+            if (!bodyOutcome.IsSuccess)
+            {
+               await WriteS3ErrorAsync(ctx, bodyOutcome.ErrorStatusCode, bodyOutcome.ErrorCode ?? "InvalidRequest", bodyOutcome.ErrorMessage ?? "Invalid request body.").ConfigureAwait(false);
+               return;
+            }
+
+            var bodyBytes = bodyOutcome.Payload;
 
             if (!TryParseDeleteRequest(Encoding.UTF8.GetString(bodyBytes), out var keys, out var quiet))
             {
@@ -337,8 +341,15 @@ internal static class S3GatewayEndpoints
                   return;
                }
 
-               WriteS3ObjectHeaders(ctx.Response, metaRes.Success, null);
                var headCond = StorageHttpHelpers.EvaluateHeadConditionals(ctx, metaRes.Success);
+
+               if (headCond == StatusCodes.Status412PreconditionFailed)
+               {
+                  ctx.Response.StatusCode = StatusCodes.Status412PreconditionFailed;
+                  return;
+               }
+
+               WriteS3ObjectHeaders(ctx.Response, metaRes.Success, null);
 
                if (headCond is not null)
                {
@@ -362,9 +373,37 @@ internal static class S3GatewayEndpoints
 
             if (!StorageHttpHelpers.TryParseSingleByteRange(rangeHeader, out var rangeStart, out var rangeLen, out var suffixLen))
             {
-               await TryWriteUnsatisfiableRangeHeaderAsync(ctx, store, blobKey).ConfigureAwait(false);
+               var metaCheck = await store.GetMetadataAsync(blobKey, ctx.RequestAborted).ConfigureAwait(false);
+
+               if (metaCheck.Failed)
+               {
+                  await WriteS3ErrorAsync(ctx, StorageHttpHelpers.MapErrorToStatusCode(metaCheck.Error.Code), metaCheck.Error.Code == StorageErrorCode.NotFound ? "NoSuchKey" : metaCheck.Error.Code.ToFastString(), metaCheck.Error.Message).ConfigureAwait(false);
+                  return;
+               }
+
+               ctx.Response.Headers["Content-Range"] = $"bytes */{metaCheck.Success.ContentLength.ToString(CultureInfo.InvariantCulture)}";
                await WriteS3ErrorAsync(ctx, StatusCodes.Status416RangeNotSatisfiable, "InvalidRange", "Requested range is invalid.").ConfigureAwait(false);
                return;
+            }
+
+            if ((rangeStart is not null || suffixLen is not null)
+               && ctx.Request.Headers.TryGetValue("If-Range", out var ifRangeVal)
+               && !string.IsNullOrWhiteSpace(ifRangeVal))
+            {
+               var metaCheck = await store.GetMetadataAsync(blobKey, ctx.RequestAborted).ConfigureAwait(false);
+
+               if (metaCheck.Failed)
+               {
+                  await WriteS3ErrorAsync(ctx, StorageHttpHelpers.MapErrorToStatusCode(metaCheck.Error.Code), metaCheck.Error.Code == StorageErrorCode.NotFound ? "NoSuchKey" : metaCheck.Error.Code.ToFastString(), metaCheck.Error.Message).ConfigureAwait(false);
+                  return;
+               }
+
+               if (!StorageHttpHelpers.IfRangeMatches(ifRangeVal.ToString(), metaCheck.Success))
+               {
+                  rangeStart = null;
+                  rangeLen = null;
+                  suffixLen = null;
+               }
             }
 
             var readRes = await store.OpenReadAsync(blobKey, new BlobReadOptions
@@ -447,9 +486,23 @@ internal static class S3GatewayEndpoints
             var store = storeRes.Success;
             var blobKey = keyRes.Success;
 
-            if (ctx.Request.Query.TryGetValue("uploadId", out var abortId) && store is IMultipartBlobStore mpAbort)
+            if (ctx.Request.Query.TryGetValue("uploadId", out var abortId))
             {
-               await mpAbort.AbortMultipartUploadAsync(abortId.ToString(), blobKey, ctx.RequestAborted).ConfigureAwait(false);
+               if (store is not IMultipartBlobStore mpAbort)
+               {
+                  await WriteS3ErrorAsync(ctx, StatusCodes.Status501NotImplemented, "NotImplemented", "Backing store does not support multipart uploads.").ConfigureAwait(false);
+                  return;
+               }
+
+               var abortRes = await mpAbort.AbortMultipartUploadAsync(abortId.ToString(), blobKey, ctx.RequestAborted).ConfigureAwait(false);
+
+               if (abortRes.Failed)
+               {
+                  var s3Code = abortRes.Error.Code == StorageErrorCode.NotFound ? "NoSuchUpload" : abortRes.Error.Code.ToFastString();
+                  await WriteS3ErrorAsync(ctx, StorageHttpHelpers.MapErrorToStatusCode(abortRes.Error.Code), s3Code, abortRes.Error.Message).ConfigureAwait(false);
+                  return;
+               }
+
                ctx.Response.StatusCode = StatusCodes.Status204NoContent;
                return;
             }
@@ -469,17 +522,7 @@ internal static class S3GatewayEndpoints
 
          if (method == "POST")
          {
-            var wireBytes = await TryReadBoundedBodyAsync(ctx.Request.Body, options.MaxRequestBodyBytes, ctx.RequestAborted).ConfigureAwait(false);
-
-            if (wireBytes is null)
-            {
-               await WriteS3ErrorAsync(ctx, StatusCodes.Status413PayloadTooLarge, "EntityTooLarge", "Request body exceeds S3 gateway maximum limit.").ConfigureAwait(false);
-               return;
-            }
-
-            var declaredSha = ResolveDeclaredPayloadSha(ctx, wireBytes.Length > 0);
-
-            if (!TryAuthenticate(ctx, credentialEntries, options, declaredSha, out var mpCred, out var mpSigner, out var mpVerified))
+            if (!TryAuthenticateBeforeBodyRead(ctx, credentialEntries, options, out var declaredSha, out var mpCred, out var mpSigner, out var mpVerified))
             {
                await WriteS3ErrorAsync(ctx, StatusCodes.Status403Forbidden, "SignatureDoesNotMatch", "The request signature does not match.").ConfigureAwait(false);
                return;
@@ -491,15 +534,6 @@ internal static class S3GatewayEndpoints
                return;
             }
 
-            var bodyOutcome = UnwrapAndVerifyBody(ctx, wireBytes, declaredSha, options.MaxRequestBodyBytes, mpSigner, mpVerified);
-
-            if (!bodyOutcome.IsSuccess)
-            {
-               await WriteS3ErrorAsync(ctx, bodyOutcome.ErrorStatusCode, bodyOutcome.ErrorCode ?? "InvalidRequest", bodyOutcome.ErrorMessage ?? "Invalid request body.").ConfigureAwait(false);
-               return;
-            }
-
-            var bodyBytes = bodyOutcome.Payload;
             var storeRes = router.GetStore(bucket);
 
             if (storeRes.Failed)
@@ -524,6 +558,36 @@ internal static class S3GatewayEndpoints
                await WriteS3ErrorAsync(ctx, StatusCodes.Status501NotImplemented, "NotImplemented", "Backing store does not support multipart uploads.").ConfigureAwait(false);
                return;
             }
+
+            if (!ctx.Request.Query.ContainsKey("uploads") && !ctx.Request.Query.ContainsKey("uploadId"))
+            {
+               await WriteS3ErrorAsync(ctx, StatusCodes.Status400BadRequest, "InvalidRequest", "Unsupported POST operation on object resource.").ConfigureAwait(false);
+               return;
+            }
+
+            if (ctx.Request.ContentLength is not null && ctx.Request.ContentLength.Value > options.MaxRequestBodyBytes)
+            {
+               await WriteS3ErrorAsync(ctx, StatusCodes.Status413PayloadTooLarge, "EntityTooLarge", "Request body exceeds S3 gateway maximum limit.").ConfigureAwait(false);
+               return;
+            }
+
+            var wireBytes = await TryReadBoundedBodyAsync(ctx.Request.Body, options.MaxRequestBodyBytes, ctx.RequestAborted).ConfigureAwait(false);
+
+            if (wireBytes is null)
+            {
+               await WriteS3ErrorAsync(ctx, StatusCodes.Status413PayloadTooLarge, "EntityTooLarge", "Request body exceeds S3 gateway maximum limit.").ConfigureAwait(false);
+               return;
+            }
+
+            var bodyOutcome = UnwrapAndVerifyBody(ctx, wireBytes, declaredSha, options.MaxRequestBodyBytes, mpSigner, mpVerified);
+
+            if (!bodyOutcome.IsSuccess)
+            {
+               await WriteS3ErrorAsync(ctx, bodyOutcome.ErrorStatusCode, bodyOutcome.ErrorCode ?? "InvalidRequest", bodyOutcome.ErrorMessage ?? "Invalid request body.").ConfigureAwait(false);
+               return;
+            }
+
+            var bodyBytes = bodyOutcome.Payload;
 
             if (ctx.Request.Query.ContainsKey("uploads"))
             {
@@ -622,21 +686,31 @@ internal static class S3GatewayEndpoints
                   return;
                }
 
-               if (!TryUnescapeCopySource(copySourceHeader.ToString(), out var rawSrc))
-               {
-                  await WriteS3ErrorAsync(ctx, StatusCodes.Status400BadRequest, "InvalidArgument", "Malformed percent-encoding in x-amz-copy-source header.").ConfigureAwait(false);
-                  return;
-               }
+               var rawCopyHeader = copySourceHeader.ToString().TrimStart('/');
+               var slash = rawCopyHeader.IndexOf('/');
 
-               var slash = rawSrc.IndexOf('/');
-
-               if (slash <= 0 || slash == rawSrc.Length - 1)
+               if (slash <= 0 || slash == rawCopyHeader.Length - 1)
                {
                   await WriteS3ErrorAsync(ctx, StatusCodes.Status400BadRequest, "InvalidArgument", "Invalid x-amz-copy-source header.").ConfigureAwait(false);
                   return;
                }
 
-               var srcBucket = rawSrc[..slash];
+               if (!TryUnescapeCopySource(rawCopyHeader[..slash], out var srcBucket)
+                  || !TryUnescapeCopySource(rawCopyHeader[(slash + 1)..], out var rawSrcKey))
+               {
+                  await WriteS3ErrorAsync(ctx, StatusCodes.Status400BadRequest, "InvalidArgument", "Malformed percent-encoding in x-amz-copy-source header.").ConfigureAwait(false);
+                  return;
+               }
+
+               var srcBucketRes = StoreName.TryCreate(srcBucket);
+
+               if (srcBucketRes.Failed)
+               {
+                  await WriteS3ErrorAsync(ctx, StatusCodes.Status400BadRequest, "InvalidBucketName", srcBucketRes.Error.Message).ConfigureAwait(false);
+                  return;
+               }
+
+               srcBucket = srcBucketRes.Success.Value;
 
                if (!IsBucketAllowed(copyCred, srcBucket))
                {
@@ -644,7 +718,7 @@ internal static class S3GatewayEndpoints
                   return;
                }
 
-               var srcKeyRes = BlobKey.TryCreate(rawSrc.AsSpan(slash + 1));
+               var srcKeyRes = BlobKey.TryCreate(rawSrcKey.AsSpan());
 
                if (srcKeyRes.Failed)
                {
@@ -701,17 +775,7 @@ internal static class S3GatewayEndpoints
                return;
             }
 
-            var wireBytes = await TryReadBoundedBodyAsync(ctx.Request.Body, options.MaxRequestBodyBytes, ctx.RequestAborted).ConfigureAwait(false);
-
-            if (wireBytes is null)
-            {
-               await WriteS3ErrorAsync(ctx, StatusCodes.Status413PayloadTooLarge, "EntityTooLarge", "Request body exceeds S3 gateway maximum limit.").ConfigureAwait(false);
-               return;
-            }
-
-            var declaredSha = ResolveDeclaredPayloadSha(ctx, hasBody: true);
-
-            if (!TryAuthenticate(ctx, credentialEntries, options, declaredSha, out var putCred, out var putSigner, out var putVerified))
+            if (!TryAuthenticateBeforeBodyRead(ctx, credentialEntries, options, out var declaredSha, out var putCred, out var putSigner, out var putVerified))
             {
                await WriteS3ErrorAsync(ctx, StatusCodes.Status403Forbidden, "SignatureDoesNotMatch", "The request signature does not match.").ConfigureAwait(false);
                return;
@@ -723,15 +787,6 @@ internal static class S3GatewayEndpoints
                return;
             }
 
-            var bodyOutcome = UnwrapAndVerifyBody(ctx, wireBytes, declaredSha, options.MaxRequestBodyBytes, putSigner, putVerified);
-
-            if (!bodyOutcome.IsSuccess)
-            {
-               await WriteS3ErrorAsync(ctx, bodyOutcome.ErrorStatusCode, bodyOutcome.ErrorCode ?? "InvalidRequest", bodyOutcome.ErrorMessage ?? "Invalid request body.").ConfigureAwait(false);
-               return;
-            }
-
-            var bodyBytes = bodyOutcome.Payload;
             var putStoreRes = router.GetStore(bucket);
 
             if (putStoreRes.Failed)
@@ -750,14 +805,59 @@ internal static class S3GatewayEndpoints
 
             var store = putStoreRes.Success;
             var blobKey = putKeyRes.Success;
+            var isMultipartPart = ctx.Request.Query.ContainsKey("uploadId") || ctx.Request.Query.ContainsKey("partNumber");
+            string? partUploadIdValue = null;
+            var partNum = 0;
 
-            if (ctx.Request.Query.TryGetValue("uploadId", out var partUploadId)
-               && ctx.Request.Query.TryGetValue("partNumber", out var partNumText)
-               && int.TryParse(partNumText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var partNum)
-               && store is IMultipartBlobStore mpPartStore)
+            if (isMultipartPart)
+            {
+               if (store is not IMultipartBlobStore)
+               {
+                  await WriteS3ErrorAsync(ctx, StatusCodes.Status501NotImplemented, "NotImplemented", "Backing store does not support multipart uploads.").ConfigureAwait(false);
+                  return;
+               }
+
+               if (!ctx.Request.Query.TryGetValue("uploadId", out var partUploadId)
+                  || string.IsNullOrWhiteSpace(partUploadId)
+                  || !ctx.Request.Query.TryGetValue("partNumber", out var partNumText)
+                  || !int.TryParse(partNumText, NumberStyles.None, CultureInfo.InvariantCulture, out partNum)
+                  || partNum is < 1 or > 10_000)
+               {
+                  await WriteS3ErrorAsync(ctx, StatusCodes.Status400BadRequest, "InvalidArgument", "Both uploadId and a valid partNumber (1-10000) are required for multipart part upload.").ConfigureAwait(false);
+                  return;
+               }
+
+               partUploadIdValue = partUploadId.ToString();
+            }
+
+            if (ctx.Request.ContentLength is not null && ctx.Request.ContentLength.Value > options.MaxRequestBodyBytes)
+            {
+               await WriteS3ErrorAsync(ctx, StatusCodes.Status413PayloadTooLarge, "EntityTooLarge", "Request body exceeds S3 gateway maximum limit.").ConfigureAwait(false);
+               return;
+            }
+
+            var wireBytes = await TryReadBoundedBodyAsync(ctx.Request.Body, options.MaxRequestBodyBytes, ctx.RequestAborted).ConfigureAwait(false);
+
+            if (wireBytes is null)
+            {
+               await WriteS3ErrorAsync(ctx, StatusCodes.Status413PayloadTooLarge, "EntityTooLarge", "Request body exceeds S3 gateway maximum limit.").ConfigureAwait(false);
+               return;
+            }
+
+            var bodyOutcome = UnwrapAndVerifyBody(ctx, wireBytes, declaredSha, options.MaxRequestBodyBytes, putSigner, putVerified);
+
+            if (!bodyOutcome.IsSuccess)
+            {
+               await WriteS3ErrorAsync(ctx, bodyOutcome.ErrorStatusCode, bodyOutcome.ErrorCode ?? "InvalidRequest", bodyOutcome.ErrorMessage ?? "Invalid request body.").ConfigureAwait(false);
+               return;
+            }
+
+            var bodyBytes = bodyOutcome.Payload;
+
+            if (isMultipartPart && partUploadIdValue is not null && store is IMultipartBlobStore mpPartStore)
             {
                using var partStream = new MemoryStream(bodyBytes, writable: false);
-               var partRes = await mpPartStore.UploadPartAsync(partUploadId.ToString(), blobKey, partNum, partStream, ctx.RequestAborted).ConfigureAwait(false);
+               var partRes = await mpPartStore.UploadPartAsync(partUploadIdValue, blobKey, partNum, partStream, ctx.RequestAborted).ConfigureAwait(false);
 
                if (partRes.Failed)
                {
@@ -798,7 +898,8 @@ internal static class S3GatewayEndpoints
                ContentDisposition = ctx.Request.Headers.TryGetValue("Content-Disposition", out var cd) ? cd.ToString() : null,
                ContentEncoding = contentCompression,
                CustomMetadata = customMeta.Count > 0 ? customMeta : null,
-               VerifyMagicBytes = true
+               MaxBytes = options.MaxRequestBodyBytes,
+               VerifyMagicBytes = contentCompression == ContentCompression.None
             }, ctx.RequestAborted).ConfigureAwait(false);
 
             if (putRes.Failed)
@@ -818,33 +919,94 @@ internal static class S3GatewayEndpoints
    {
       var list = new List<(S3GatewayCredential Credential, AwsSigV4Signer Signer)>(options.Credentials.Count + 1);
 
-      if (!string.IsNullOrWhiteSpace(options.AccessKeyId) && !string.IsNullOrWhiteSpace(options.SecretAccessKey))
+      try
       {
-         var rootCred = new S3GatewayCredential
+         if (!string.IsNullOrWhiteSpace(options.AccessKeyId) && !string.IsNullOrWhiteSpace(options.SecretAccessKey))
          {
-            AccessKeyId = options.AccessKeyId,
-            SecretAccessKey = options.SecretAccessKey
-         };
+            var rootCred = new S3GatewayCredential
+            {
+               AccessKeyId = options.AccessKeyId,
+               SecretAccessKey = options.SecretAccessKey
+            };
 
-         list.Add((rootCred, new AwsSigV4Signer(rootCred.AccessKeyId, rootCred.SecretAccessKey, options.Region, "s3")));
+            list.Add((rootCred, new AwsSigV4Signer(rootCred.AccessKeyId, rootCred.SecretAccessKey, options.Region, "s3")));
+         }
+
+         for (var i = 0; i < options.Credentials.Count; i++)
+         {
+            var cred = options.Credentials[i];
+            list.Add((cred, new AwsSigV4Signer(cred.AccessKeyId, cred.SecretAccessKey, options.Region, "s3", cred.SessionToken)));
+         }
+
+         if (list.Count == 0)
+         {
+            throw new ArgumentException("At least one S3 gateway credential must be configured via AccessKeyId/SecretAccessKey or Credentials.", nameof(options));
+         }
+
+         return [.. list];
       }
-
-      for (var i = 0; i < options.Credentials.Count; i++)
+      catch
       {
-         var cred = options.Credentials[i];
-         list.Add((cred, new AwsSigV4Signer(cred.AccessKeyId, cred.SecretAccessKey, options.Region, "s3", cred.SessionToken)));
-      }
+         for (var i = 0; i < list.Count; i++)
+         {
+            list[i].Signer.Dispose();
+         }
 
-      if (list.Count == 0)
-      {
-         throw new ArgumentException("At least one S3 gateway credential must be configured via AccessKeyId/SecretAccessKey or Credentials.", nameof(options));
+         throw;
       }
-
-      return [.. list];
    }
 
    private static bool IsBucketAllowed(S3GatewayCredential credential, string bucket)
       => credential.AllowedBuckets is null || credential.AllowedBuckets.Contains(bucket);
+
+   private static bool TryAuthenticateBeforeBodyRead(
+      HttpContext ctx,
+      (S3GatewayCredential Credential, AwsSigV4Signer Signer)[] entries,
+      S3GatewayOptions options,
+      out string declaredSha,
+      [NotNullWhen(true)] out S3GatewayCredential? matchedCredential,
+      [NotNullWhen(true)] out AwsSigV4Signer? matchedSigner,
+      out AwsSigV4VerifiedRequest verifiedRequest)
+   {
+      if (ctx.Request.Headers.TryGetValue("x-amz-content-sha256", out var hSha))
+      {
+         var trimmed = hSha.ToString().Trim();
+
+         if (!string.IsNullOrEmpty(trimmed))
+         {
+            declaredSha = trimmed;
+            return TryAuthenticate(ctx, entries, options, declaredSha, out matchedCredential, out matchedSigner, out verifiedRequest);
+         }
+      }
+
+      if (ctx.Request.ContentLength == 0)
+      {
+         declaredSha = AwsSigV4Signer.EmptyPayloadSha256Hex;
+
+         if (TryAuthenticate(ctx, entries, options, declaredSha, out matchedCredential, out matchedSigner, out verifiedRequest))
+         {
+            return true;
+         }
+
+         declaredSha = AwsSigV4Signer.UnsignedPayload;
+         return TryAuthenticate(ctx, entries, options, declaredSha, out matchedCredential, out matchedSigner, out verifiedRequest);
+      }
+
+      declaredSha = AwsSigV4Signer.UnsignedPayload;
+
+      if (TryAuthenticate(ctx, entries, options, declaredSha, out matchedCredential, out matchedSigner, out verifiedRequest))
+      {
+         return true;
+      }
+
+      if (ctx.Request.ContentLength is null)
+      {
+         declaredSha = AwsSigV4Signer.EmptyPayloadSha256Hex;
+         return TryAuthenticate(ctx, entries, options, declaredSha, out matchedCredential, out matchedSigner, out verifiedRequest);
+      }
+
+      return false;
+   }
 
    private static string ResolveDeclaredPayloadSha(HttpContext ctx, bool hasBody)
    {
@@ -1153,15 +1315,13 @@ internal static class S3GatewayEndpoints
       return CryptographicOperations.FixedTimeEquals(actual, expected);
    }
 
-   private static bool TryUnescapeCopySource(string rawHeader, out string unescaped)
+   private static bool TryUnescapeCopySource(string rawSegment, out string unescaped)
    {
-      var trimmed = rawHeader.TrimStart('/');
-
-      for (var i = 0; i < trimmed.Length; i++)
+      for (var i = 0; i < rawSegment.Length; i++)
       {
-         if (trimmed[i] == '%')
+         if (rawSegment[i] == '%')
          {
-            if (i + 2 >= trimmed.Length || !char.IsAsciiHexDigit(trimmed[i + 1]) || !char.IsAsciiHexDigit(trimmed[i + 2]))
+            if (i + 2 >= rawSegment.Length || !char.IsAsciiHexDigit(rawSegment[i + 1]) || !char.IsAsciiHexDigit(rawSegment[i + 2]))
             {
                unescaped = string.Empty;
                return false;
@@ -1173,7 +1333,7 @@ internal static class S3GatewayEndpoints
 
       try
       {
-         unescaped = Uri.UnescapeDataString(trimmed);
+         unescaped = Uri.UnescapeDataString(rawSegment);
          return true;
       }
       catch (UriFormatException)
@@ -1470,13 +1630,20 @@ internal static class S3GatewayEndpoints
 
    private static async ValueTask<byte[]?> TryReadBoundedBodyAsync(Stream stream, long maxBytes, CancellationToken ct)
    {
+      if (maxBytes <= 0)
+      {
+         return null;
+      }
+
       using var ms = new MemoryStream();
       using var bufferOwner = new MemoryOwner<byte>(65536, clearArray: false);
       long total = 0;
 
       while (true)
       {
-         var read = await stream.ReadAsync(bufferOwner.Memory, ct).ConfigureAwait(false);
+         var remaining = maxBytes - total;
+         var toRead = remaining >= bufferOwner.Length ? bufferOwner.Length : (int)remaining + 1;
+         var read = await stream.ReadAsync(bufferOwner.Memory[..toRead], ct).ConfigureAwait(false);
 
          if (read == 0)
          {

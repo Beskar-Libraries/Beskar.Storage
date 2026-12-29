@@ -74,14 +74,16 @@ public sealed class BeskarStorageWebHostOptions
       var apiKey = NonEmpty(section["ApiKey"]);
       var apiSection = section.GetSection("Api");
       var effectiveApiKey = NonEmpty(apiSection["ApiKey"]) ?? apiKey;
-      var requireWrites = ParseBool(apiSection["RequireAuthForWrites"] ?? section["RequireAuthForWrites"], !string.IsNullOrEmpty(effectiveApiKey));
+      var requireWrites = ParseBool(apiSection["RequireAuthForWrites"] ?? section["RequireAuthForWrites"], true);
       var requireReads = ParseBool(apiSection["RequireAuthForReads"] ?? section["RequireAuthForReads"], false);
+      var allowMimeBypass = ParseBool(apiSection["AllowClientMimeVerificationBypass"] ?? section["AllowClientMimeVerificationBypass"], false);
       var maxUploadBytes = ParseLong(apiSection["MaxUploadBytes"] ?? section["MaxUploadBytes"], 512L * 1024 * 1024);
 
       var mediaSection = section.GetSection("Media");
       var mediaAllowed = ReadStringSet(mediaSection.GetSection("AllowedStores"));
       var mediaDenied = ReadStringSet(mediaSection.GetSection("DeniedStores"));
       var mediaApiKey = NonEmpty(mediaSection["ApiKey"]) ?? effectiveApiKey;
+      var requireMediaSetAuth = ParseNullableBool(mediaSection["RequireAuthForMediaSet"]);
 
       var s3Section = section.GetSection("S3Gateway");
       var s3Enabled = ParseBool(s3Section["Enabled"] ?? section["EnableS3Gateway"], false);
@@ -130,6 +132,7 @@ public sealed class BeskarStorageWebHostOptions
             ApiKey = effectiveApiKey,
             RequireAuthForWrites = requireWrites,
             RequireAuthForReads = requireReads,
+            AllowClientMimeVerificationBypass = allowMimeBypass,
             MaxUploadBytes = maxUploadBytes
          },
          EnableMedia = ParseBool(section["EnableMedia"] ?? mediaSection["Enabled"], true),
@@ -139,7 +142,8 @@ public sealed class BeskarStorageWebHostOptions
             AllowedStores = mediaAllowed,
             DeniedStores = mediaDenied,
             ApiKey = mediaApiKey,
-            RequireAuth = ParseBool(mediaSection["RequireAuth"], false)
+            RequireAuth = ParseBool(mediaSection["RequireAuth"], false),
+            RequireAuthForMediaSet = requireMediaSetAuth
          },
          EnableStaticAssets = ParseBool(section["EnableStaticAssets"], true),
          StaticAssetsPrefix = NonEmpty(section["StaticAssetsPrefix"]) ?? "/assets",
@@ -167,6 +171,9 @@ public sealed class BeskarStorageWebHostOptions
 
    private static bool ParseBool(string? value, bool fallback)
       => bool.TryParse(value, out var parsed) ? parsed : fallback;
+
+   private static bool? ParseNullableBool(string? value)
+      => bool.TryParse(value, out var parsed) ? parsed : null;
 
    private static long ParseLong(string? value, long fallback)
       => long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) && parsed > 0

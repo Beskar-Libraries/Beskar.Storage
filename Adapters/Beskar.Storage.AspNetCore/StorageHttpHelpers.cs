@@ -8,6 +8,7 @@ using Beskar.Storage.Contracts.Enums;
 using Beskar.Storage.Contracts.Interfaces;
 using Beskar.Storage.Contracts.Models;
 using Beskar.Storage.Contracts.Primitives;
+using Beskar.Storage.Mime;
 using Beskar.Storage.Security;
 using Microsoft.AspNetCore.Http;
 
@@ -82,13 +83,35 @@ internal static class StorageHttpHelpers
       {
          var metaRes = await router.GetMetadataAsync(key, storeName, ct).ConfigureAwait(false);
 
-         if (metaRes.HasValue)
+         if (metaRes.Failed)
          {
-            ctx.Response.Headers["Content-Range"] = $"bytes */{metaRes.Success.ContentLength.ToString(CultureInfo.InvariantCulture)}";
+            await WriteErrorJsonAsync(ctx, metaRes.Error, ct).ConfigureAwait(false);
+            return;
          }
 
+         ctx.Response.Headers["Content-Range"] = $"bytes */{metaRes.Success.ContentLength.ToString(CultureInfo.InvariantCulture)}";
          await WriteErrorJsonAsync(ctx, StorageError.InvalidRange("Malformed Range header.", storeName, key.Value), ct).ConfigureAwait(false);
          return;
+      }
+
+      if ((rangeStart is not null || suffixLength is not null)
+         && ctx.Request.Headers.TryGetValue("If-Range", out var ifRangeVal)
+         && !string.IsNullOrWhiteSpace(ifRangeVal))
+      {
+         var metaRes = await router.GetMetadataAsync(key, storeName, ct).ConfigureAwait(false);
+
+         if (metaRes.Failed)
+         {
+            await WriteErrorJsonAsync(ctx, metaRes.Error, ct).ConfigureAwait(false);
+            return;
+         }
+
+         if (!IfRangeMatches(ifRangeVal.ToString(), metaRes.Success))
+         {
+            rangeStart = null;
+            rangeLength = null;
+            suffixLength = null;
+         }
       }
 
       var readOpts = BuildReadOptions(ctx, rangeStart, rangeLength, suffixLength);
@@ -157,13 +180,35 @@ internal static class StorageHttpHelpers
       {
          var metaRes = await store.GetMetadataAsync(key, ct).ConfigureAwait(false);
 
-         if (metaRes.HasValue)
+         if (metaRes.Failed)
          {
-            ctx.Response.Headers["Content-Range"] = $"bytes */{metaRes.Success.ContentLength.ToString(CultureInfo.InvariantCulture)}";
+            await WriteErrorJsonAsync(ctx, metaRes.Error, ct).ConfigureAwait(false);
+            return;
          }
 
+         ctx.Response.Headers["Content-Range"] = $"bytes */{metaRes.Success.ContentLength.ToString(CultureInfo.InvariantCulture)}";
          await WriteErrorJsonAsync(ctx, StorageError.InvalidRange("Malformed Range header.", store.Name, key.Value), ct).ConfigureAwait(false);
          return;
+      }
+
+      if ((rangeStart is not null || suffixLength is not null)
+         && ctx.Request.Headers.TryGetValue("If-Range", out var ifRangeVal)
+         && !string.IsNullOrWhiteSpace(ifRangeVal))
+      {
+         var metaRes = await store.GetMetadataAsync(key, ct).ConfigureAwait(false);
+
+         if (metaRes.Failed)
+         {
+            await WriteErrorJsonAsync(ctx, metaRes.Error, ct).ConfigureAwait(false);
+            return;
+         }
+
+         if (!IfRangeMatches(ifRangeVal.ToString(), metaRes.Success))
+         {
+            rangeStart = null;
+            rangeLength = null;
+            suffixLength = null;
+         }
       }
 
       var readOpts = BuildReadOptions(ctx, rangeStart, rangeLength, suffixLength);
@@ -434,14 +479,19 @@ internal static class StorageHttpHelpers
 
       if (!span.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase))
       {
-         return false;
+         return true;
       }
 
       span = span["bytes=".Length..].Trim();
 
-      if (span.IndexOf(',') >= 0)
+      if (span.IsEmpty)
       {
          return false;
+      }
+
+      if (span.IndexOf(',') >= 0)
+      {
+         return true;
       }
 
       var dash = span.IndexOf('-');
@@ -457,7 +507,7 @@ internal static class StorageHttpHelpers
       if (startPart.IsEmpty)
       {
          if (endPart.IsEmpty
-            || !long.TryParse(endPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedSuffix)
+            || !long.TryParse(endPart, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedSuffix)
             || parsedSuffix <= 0)
          {
             return false;
@@ -467,7 +517,7 @@ internal static class StorageHttpHelpers
          return true;
       }
 
-      if (!long.TryParse(startPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedStart) || parsedStart < 0)
+      if (!long.TryParse(startPart, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedStart))
       {
          return false;
       }
@@ -476,7 +526,7 @@ internal static class StorageHttpHelpers
 
       if (!endPart.IsEmpty)
       {
-         if (!long.TryParse(endPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedEnd) || parsedEnd < parsedStart)
+         if (!long.TryParse(endPart, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedEnd) || parsedEnd < parsedStart)
          {
             return false;
          }
@@ -492,6 +542,27 @@ internal static class StorageHttpHelpers
       }
 
       return true;
+   }
+
+   public static bool IfRangeMatches(string ifRangeHeader, BlobMetadata meta)
+   {
+      var trimmed = ifRangeHeader.Trim();
+
+      if (trimmed.StartsWith('"') || trimmed.StartsWith("W/", StringComparison.Ordinal))
+      {
+         return StorageHeaderSanitizer.ETagMatches(trimmed, meta.ETag, strongComparison: true);
+      }
+
+      if (DateTimeOffset.TryParse(
+         trimmed,
+         CultureInfo.InvariantCulture,
+         DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+         out var parsedDate))
+      {
+         return meta.LastModifiedUtc.ToUnixTimeSeconds() == parsedDate.ToUnixTimeSeconds();
+      }
+
+      return false;
    }
 
    public static void ApplyBlobResponseHeaders(HttpResponse response, BlobMetadata meta, string? overrideDisposition = null)
@@ -526,7 +597,7 @@ internal static class StorageHttpHelpers
          response.Headers.ContentDisposition = disp;
       }
 
-      if (RequiresSandboxCsp(meta.ContentType))
+      if (MagicMimeInspector.RequiresSandboxCsp(meta.ContentType))
       {
          response.Headers["Content-Security-Policy"] = "default-src 'none'; sandbox";
       }
@@ -534,8 +605,15 @@ internal static class StorageHttpHelpers
 
    private static void WriteHeadMetadataResponse(HttpContext ctx, BlobMetadata meta, string? overrideDisposition)
    {
-      ApplyBlobResponseHeaders(ctx.Response, meta, overrideDisposition);
       var headCond = EvaluateHeadConditionals(ctx, meta);
+
+      if (headCond == StatusCodes.Status412PreconditionFailed)
+      {
+         ctx.Response.StatusCode = StatusCodes.Status412PreconditionFailed;
+         return;
+      }
+
+      ApplyBlobResponseHeaders(ctx.Response, meta, overrideDisposition);
 
       if (headCond is not null)
       {
@@ -583,14 +661,4 @@ internal static class StorageHttpHelpers
          }
       }
    }
-
-   private static bool RequiresSandboxCsp(string contentType)
-      => contentType.StartsWith("text/html", StringComparison.OrdinalIgnoreCase)
-         || contentType.StartsWith("image/svg+xml", StringComparison.OrdinalIgnoreCase)
-         || contentType.StartsWith("application/xhtml+xml", StringComparison.OrdinalIgnoreCase)
-         || contentType.StartsWith("application/xml", StringComparison.OrdinalIgnoreCase)
-         || contentType.StartsWith("text/xml", StringComparison.OrdinalIgnoreCase)
-         || contentType.StartsWith("text/javascript", StringComparison.OrdinalIgnoreCase)
-         || contentType.StartsWith("application/javascript", StringComparison.OrdinalIgnoreCase)
-         || contentType.StartsWith("application/ecmascript", StringComparison.OrdinalIgnoreCase);
 }

@@ -29,14 +29,26 @@ internal sealed class UploadLimitStream(Stream inner, long maxBytes) : Stream
 
    public override int Read(Span<byte> buffer)
    {
-      var read = inner.Read(buffer);
+      if (buffer.IsEmpty)
+      {
+         return 0;
+      }
+
+      var maxRead = ComputeBoundedReadCount(buffer.Length);
+      var read = inner.Read(buffer[..maxRead]);
       TrackBytes(read);
       return read;
    }
 
    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
    {
-      var read = await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+      if (buffer.IsEmpty)
+      {
+         return 0;
+      }
+
+      var maxRead = ComputeBoundedReadCount(buffer.Length);
+      var read = await inner.ReadAsync(buffer[..maxRead], cancellationToken).ConfigureAwait(false);
       TrackBytes(read);
       return read;
    }
@@ -56,6 +68,19 @@ internal sealed class UploadLimitStream(Stream inner, long maxBytes) : Stream
    public override void SetLength(long value) => throw new NotSupportedException();
 
    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+   private int ComputeBoundedReadCount(int requested)
+   {
+      var remaining = maxBytes - _totalRead;
+
+      if (remaining < 0)
+      {
+         throw new UploadLimitExceededException(maxBytes);
+      }
+
+      var limit = remaining >= int.MaxValue ? int.MaxValue : (int)remaining + 1;
+      return Math.Min(requested, limit);
+   }
 
    private void TrackBytes(int read)
    {

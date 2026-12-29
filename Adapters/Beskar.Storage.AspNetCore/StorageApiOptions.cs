@@ -22,6 +22,9 @@ public sealed class StorageApiOptions
    /// <summary>Gets or sets a value indicating whether mutating operations (<c>PUT</c>/<c>POST</c>/<c>DELETE</c>) require authentication (defaults to <see langword="true"/>; fails closed if neither <see cref="ApiKey"/> nor <see cref="AuthorizeAsync"/> is configured).</summary>
    public bool RequireAuthForWrites { get; init; } = true;
 
+   /// <summary>Gets or sets a value indicating whether clients may request bypassing magic-byte MIME verification via <c>X-Beskar-Verify-Mime: false</c> or form fields (defaults to <see langword="false"/>).</summary>
+   public bool AllowClientMimeVerificationBypass { get; init; }
+
    /// <summary>Gets or sets the maximum permitted single upload size accepted by the HTTP API (defaults to 512 MiB).</summary>
    public long MaxUploadBytes { get; init; } = 512L * 1024 * 1024;
 }

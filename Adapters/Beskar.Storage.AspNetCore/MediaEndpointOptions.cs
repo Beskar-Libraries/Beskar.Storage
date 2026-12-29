@@ -25,4 +25,7 @@ public sealed class MediaEndpointOptions
 
    /// <summary>Gets or sets a value indicating whether requests to media endpoints must be authenticated.</summary>
    public bool RequireAuth { get; init; }
+
+   /// <summary>Gets or sets whether <c>-set</c> responsive srcset endpoints require authentication (defaults to enforcing authentication whenever <see cref="RequireAuth"/> or transform signing is enabled).</summary>
+   public bool? RequireAuthForMediaSet { get; init; }
 }

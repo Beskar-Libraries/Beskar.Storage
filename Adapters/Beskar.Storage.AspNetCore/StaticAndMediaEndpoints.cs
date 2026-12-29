@@ -47,7 +47,8 @@ internal static class StaticAndMediaEndpoints
    public static async Task WriteStaticAssetResponseAsync(HttpContext ctx, StaticAssetPayload payload, bool isHead)
    {
       var desc = payload.Descriptor;
-      ctx.Response.Headers.ETag = desc.ETag;
+      var variantETag = FormatVariantETag(desc.ETag, payload.Encoding);
+      ctx.Response.Headers.ETag = variantETag;
       ctx.Response.Headers.Vary = "Accept-Encoding";
       ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
       ctx.Response.Headers["Last-Modified"] = desc.LastModifiedUtc.UtcDateTime.ToString("R", CultureInfo.InvariantCulture);
@@ -57,7 +58,7 @@ internal static class StaticAndMediaEndpoints
 
       var hasIfNoneMatch = ctx.Request.Headers.TryGetValue("If-None-Match", out var inm) && !string.IsNullOrWhiteSpace(inm);
 
-      if (hasIfNoneMatch && StorageHeaderSanitizer.ETagMatches(inm.ToString(), desc.ETag))
+      if (hasIfNoneMatch && StorageHeaderSanitizer.ETagMatches(inm.ToString(), variantETag))
       {
          ctx.Response.StatusCode = StatusCodes.Status304NotModified;
          return;
@@ -97,26 +98,37 @@ internal static class StaticAndMediaEndpoints
 
       endpoints.MapMethods($"{prefix}/{{store}}/{{*key}}", ["GET", "HEAD"], async ctx =>
       {
+         var isHead = HttpMethods.IsHead(ctx.Request.Method);
+
          if (options.RequireAuth
             && !await StorageHttpHelpers.CheckRequestAuthAsync(ctx, options.ApiKey, options.AuthorizeAsync).ConfigureAwait(false))
          {
-            await StorageHttpHelpers.WriteErrorJsonAsync(ctx, StorageError.Unauthorized("Authentication is required for media endpoints."), ctx.RequestAborted).ConfigureAwait(false);
+            await WriteMediaErrorAsync(ctx, StorageError.Unauthorized("Authentication is required for media endpoints."), isHead).ConfigureAwait(false);
             return;
          }
 
-         var store = ctx.GetRouteValue("store")?.ToString() ?? string.Empty;
+         var rawStore = ctx.GetRouteValue("store")?.ToString() ?? string.Empty;
+         var storeNameRes = StoreName.TryCreate(rawStore);
+
+         if (storeNameRes.Failed)
+         {
+            await WriteMediaErrorAsync(ctx, storeNameRes.Error, isHead).ConfigureAwait(false);
+            return;
+         }
+
+         var store = storeNameRes.Success.Value;
          var key = ctx.GetRouteValue("key")?.ToString() ?? string.Empty;
          var keyRes = BlobKey.TryCreate(key);
 
          if (keyRes.Failed)
          {
-            await StorageHttpHelpers.WriteErrorJsonAsync(ctx, keyRes.Error, ctx.RequestAborted).ConfigureAwait(false);
+            await WriteMediaErrorAsync(ctx, keyRes.Error, isHead).ConfigureAwait(false);
             return;
          }
 
          if (!TryCheckMediaStorePolicy(options, store, out var policyError))
          {
-            await StorageHttpHelpers.WriteErrorJsonAsync(ctx, policyError, ctx.RequestAborted).ConfigureAwait(false);
+            await WriteMediaErrorAsync(ctx, policyError, isHead).ConfigureAwait(false);
             return;
          }
 
@@ -124,9 +136,18 @@ internal static class StaticAndMediaEndpoints
          var q = ctx.Request.Query;
          var presetName = q.TryGetValue("preset", out var pr) && !string.IsNullOrWhiteSpace(pr) ? pr.ToString() : null;
          var sig = q.TryGetValue("sig", out var sg) ? sg.ToString() : null;
-         long? expMs = q.TryGetValue("exp", out var ex) && long.TryParse(ex, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedExp)
-            ? parsedExp
-            : null;
+         long? expMs = null;
+
+         if (q.TryGetValue("exp", out var ex) && !string.IsNullOrEmpty(ex))
+         {
+            if (!long.TryParse(ex, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedExp))
+            {
+               await WriteMediaErrorAsync(ctx, StorageError.SignatureInvalid("Malformed transform expiration timestamp.", store, keyRes.Success.Value), isHead).ConfigureAwait(false);
+               return;
+            }
+
+            expMs = parsedExp;
+         }
 
          var spec = presetName is not null && pipeline.Presets.TryGetValue(presetName, out var preset)
             ? ApplyQueryOverrides(preset.Transform, q)
@@ -136,7 +157,7 @@ internal static class StaticAndMediaEndpoints
 
          if (verify.Failed)
          {
-            await StorageHttpHelpers.WriteErrorJsonAsync(ctx, verify.Error, ctx.RequestAborted).ConfigureAwait(false);
+            await WriteMediaErrorAsync(ctx, verify.Error, isHead).ConfigureAwait(false);
             return;
          }
 
@@ -145,16 +166,18 @@ internal static class StaticAndMediaEndpoints
 
          if (result.Failed)
          {
-            await StorageHttpHelpers.WriteErrorJsonAsync(ctx, result.Error, ctx.RequestAborted).ConfigureAwait(false);
+            await WriteMediaErrorAsync(ctx, result.Error, isHead).ConfigureAwait(false);
             return;
          }
 
          var output = result.Success;
          ctx.Response.Headers.ETag = output.ETag;
-         ctx.Response.Headers.Vary = "Accept";
+         ctx.Response.Headers.Vary = options.RequireAuth ? "Accept, Authorization, X-Api-Key" : "Accept";
          ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
          ctx.Response.Headers["X-Beskar-Dimensions"] = $"{output.Width.ToString(CultureInfo.InvariantCulture)}x{output.Height.ToString(CultureInfo.InvariantCulture)}";
-         ctx.Response.Headers.CacheControl = "public, max-age=31536000, immutable";
+         ctx.Response.Headers.CacheControl = options.RequireAuth
+            ? "private, max-age=3600, must-revalidate"
+            : "public, max-age=31536000, immutable";
 
          if (ctx.Request.Headers.TryGetValue("If-None-Match", out var inm)
             && StorageHeaderSanitizer.ETagMatches(inm.ToString(), output.ETag))
@@ -166,7 +189,7 @@ internal static class StaticAndMediaEndpoints
          ctx.Response.ContentType = output.ContentType;
          ctx.Response.ContentLength = output.Content.Length;
 
-         if (!HttpMethods.IsHead(ctx.Request.Method) && !output.Content.IsEmpty)
+         if (!isHead && !output.Content.IsEmpty)
          {
             await ctx.Response.Body.WriteAsync(output.Content, ctx.RequestAborted).ConfigureAwait(false);
          }
@@ -174,14 +197,26 @@ internal static class StaticAndMediaEndpoints
 
       endpoints.MapGet($"{prefix}-set/{{store}}/{{*key}}", async ctx =>
       {
-         if (options.RequireAuth
+         var pipeline = ctx.RequestServices.GetRequiredService<IMediaPipeline>();
+         var requireMediaSetAuth = options.RequireAuthForMediaSet ?? (options.RequireAuth || pipeline.IsSigningEnabled);
+
+         if (requireMediaSetAuth
             && !await StorageHttpHelpers.CheckRequestAuthAsync(ctx, options.ApiKey, options.AuthorizeAsync).ConfigureAwait(false))
          {
-            await StorageHttpHelpers.WriteErrorJsonAsync(ctx, StorageError.Unauthorized("Authentication is required for media endpoints."), ctx.RequestAborted).ConfigureAwait(false);
+            await StorageHttpHelpers.WriteErrorJsonAsync(ctx, StorageError.Unauthorized("Authentication is required for media-set endpoints."), ctx.RequestAborted).ConfigureAwait(false);
             return;
          }
 
-         var store = ctx.GetRouteValue("store")?.ToString() ?? string.Empty;
+         var rawStore = ctx.GetRouteValue("store")?.ToString() ?? string.Empty;
+         var storeNameRes = StoreName.TryCreate(rawStore);
+
+         if (storeNameRes.Failed)
+         {
+            await StorageHttpHelpers.WriteErrorJsonAsync(ctx, storeNameRes.Error, ctx.RequestAborted).ConfigureAwait(false);
+            return;
+         }
+
+         var store = storeNameRes.Success.Value;
          var key = ctx.GetRouteValue("key")?.ToString() ?? string.Empty;
          var keyRes = BlobKey.TryCreate(key);
 
@@ -201,7 +236,6 @@ internal static class StaticAndMediaEndpoints
             ? p.ToString()
             : "blog-content";
 
-         var pipeline = ctx.RequestServices.GetRequiredService<IMediaPipeline>();
          var setRes = await pipeline.BuildResponsiveSetAsync(store, keyRes.Success, presetName, ct: ctx.RequestAborted).ConfigureAwait(false);
 
          if (setRes.Failed)
@@ -245,9 +279,38 @@ internal static class StaticAndMediaEndpoints
             writer.WriteEndObject();
          }
 
+         if (requireMediaSetAuth)
+         {
+            ctx.Response.Headers.CacheControl = "private, no-store";
+            ctx.Response.Headers.Vary = "Authorization, X-Api-Key";
+         }
+
          ctx.Response.ContentType = "application/json; charset=utf-8";
          await ctx.Response.Body.WriteAsync(buffer.WrittenMemory, ctx.RequestAborted).ConfigureAwait(false);
       });
+   }
+
+   private static async Task WriteMediaErrorAsync(HttpContext ctx, StorageError error, bool isHead)
+   {
+      if (isHead)
+      {
+         ctx.Response.StatusCode = StorageHttpHelpers.MapErrorToStatusCode(error.Code);
+         return;
+      }
+
+      await StorageHttpHelpers.WriteErrorJsonAsync(ctx, error, ctx.RequestAborted).ConfigureAwait(false);
+   }
+
+   private static string FormatVariantETag(string baseETag, ContentCompression encoding)
+   {
+      var encToken = AcceptEncodingNegotiator.ToHeaderToken(encoding);
+
+      if (encToken is null || baseETag.Length < 2 || baseETag[^1] != '"')
+      {
+         return baseETag;
+      }
+
+      return $"{baseETag[..^1]}-{encToken}\"";
    }
 
    private static bool TryCheckMediaStorePolicy(MediaEndpointOptions options, string storeName, out StorageError error)
@@ -278,6 +341,8 @@ internal static class StaticAndMediaEndpoints
       var dpr = baseSpec.Dpr;
       var focalX = baseSpec.FocalX;
       var focalY = baseSpec.FocalY;
+      var stripMetadata = baseSpec.StripMetadata;
+      var autoOrient = baseSpec.AutoOrient;
       var sharpen = baseSpec.Sharpen;
       var blurSigma = baseSpec.BlurSigma;
 
@@ -311,9 +376,19 @@ internal static class StaticAndMediaEndpoints
          focalY = fy;
       }
 
-      if (q.TryGetValue("sharpen", out var shStr) && (shStr == "1" || string.Equals(shStr, "true", StringComparison.OrdinalIgnoreCase)))
+      if (q.TryGetValue("strip", out var stripStr) && TryParseFlag(stripStr.ToString(), out var parsedStrip))
       {
-         sharpen = true;
+         stripMetadata = parsedStrip;
+      }
+
+      if (q.TryGetValue("orient", out var orientStr) && TryParseFlag(orientStr.ToString(), out var parsedOrient))
+      {
+         autoOrient = parsedOrient;
+      }
+
+      if (q.TryGetValue("sharpen", out var shStr) && TryParseFlag(shStr.ToString(), out var parsedSharpen))
+      {
+         sharpen = parsedSharpen;
       }
 
       if (q.TryGetValue("blur", out var blurStr) && double.TryParse(blurStr, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedBlur))
@@ -356,8 +431,28 @@ internal static class StaticAndMediaEndpoints
          Dpr = dpr,
          FocalX = focalX,
          FocalY = focalY,
+         StripMetadata = stripMetadata,
+         AutoOrient = autoOrient,
          Sharpen = sharpen,
          BlurSigma = blurSigma
       };
+   }
+
+   private static bool TryParseFlag(string value, out bool result)
+   {
+      if (value == "1" || string.Equals(value, "true", StringComparison.OrdinalIgnoreCase))
+      {
+         result = true;
+         return true;
+      }
+
+      if (value == "0" || string.Equals(value, "false", StringComparison.OrdinalIgnoreCase))
+      {
+         result = false;
+         return true;
+      }
+
+      result = false;
+      return false;
    }
 }
