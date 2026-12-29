@@ -123,3 +123,39 @@ builder.Services.AddBeskarStorage(storage => storage
       SweepInterval = TimeSpan.FromMinutes(15)
    }));
 ```
+
+---
+
+## Production Hosting & Public Exposure Guide
+
+Treat `Beskar.Storage.Server` and `MapBeskarStorage(...)` like a self-hosted object store (such as MinIO or S3): **do not expose the default configuration directly to the public internet.** Keep management and admin surfaces internal behind a real web application, and place a reverse proxy or CDN (Caddy, Nginx, Cloudflare, YARP) in front of any public delivery surface.
+
+### Why Default Settings Should Not Be Exposed Directly
+
+- **Public reads and enumeration by default**: `StorageApiOptions.RequireAuthForReads` (and `StorageHostOptions.RequireAuthForReads`) defaults to `false`. Leaving it unset exposes `GET /api/storage/stores`, `GET /api/storage/list/{store}`, `GET`/`HEAD /api/storage/blobs/{store}/{*key}`, `/api/storage/assets`, and `/api/storage/presets` without authentication.
+- **Unauthenticated health diagnostics**: `GET /health/storage` has no built-in authentication and returns store names, provider types, latency, blob counts, byte usage, and backend error messages.
+- **Coarse REST API authorization**: `StorageApiOptions.ApiKey` is a single shared admin credential with full access across all stores (including `DELETE /prefix/{store}?confirmAll=true` and `POST /transfer`). Per-user or multi-tenant isolation requires your own application routes or custom `AuthorizeAsync` / ASP.NET Core authorization policies (`ConfigureApiEndpoints`).
+- **Edge & DoS hardening lives at the proxy/host layer**: `Host/Beskar.Storage.Server` does not configure TLS termination, HSTS, forwarded headers, or rate limiting, and sets Kestrel's request body limit to `MaxUploadBytes` (`512 MiB` by default).
+- **S3 gateway buffers request bodies in memory**: `MapBeskarS3Gateway` reads upload bodies into memory up to `S3GatewayOptions.MaxRequestBodyBytes` (default `256 MiB`) to verify SigV4/checksum integrity. Under untrusted public traffic, concurrent large uploads can exhaust RAM unless `MaxRequestBodyBytes` is lowered and concurrency/rate limits are enforced at the edge.
+- **Standalone server media defaults**: Although `MediaPipelineOptions.RequireSignatureForAdHocTransforms` defaults to `true` in C#, `Host/Beskar.Storage.Server/appsettings.json` sets it to `false` and leaves `AllowedStores` unset (denying only `cache`). If a real `IImageProcessor` is registered, public `/media` endpoints without signatures are vulnerable to CPU and derivative-cache amplification DoS.
+
+### Recommended Deployment Topologies
+
+1. **Embed inside your ASP.NET Core web app (recommended for most apps)**
+   - Register `AddBeskarStorage(...)` in-process instead of exposing `Beskar.Storage.Server`.
+   - Serve private or tenant-scoped files through your own authenticated routes using `ctx.StreamBlobAsync(...)` or `BeskarStorageResults.Blob(...)`.
+   - Map only `MapBeskarStaticAssets()` and (if needed) `MapBeskarMedia(...)` with `AllowedStores` and `RequireSignatureForAdHocTransforms = true`, behind a reverse proxy or CDN.
+
+2. **Internal storage service + reverse proxy/CDN for delivery only (recommended for dedicated storage hosts)**
+   - Run `Beskar.Storage.Server` on a private network (loopback, VPC, or internal Docker network) with `RequireAuthForReads = true` and strong production secrets.
+   - Put your real web application in front to enforce user sessions, tenant prefix boundaries, quotas, and minting of short-lived presigned URLs.
+   - If browsers need direct-to-storage uploads or downloads, terminate TLS and enforce rate limits at a reverse proxy/CDN and expose **only** the public delivery paths:
+     - `/api/storage/signed/*` (short-lived HMAC presigned URLs over HTTPS; note that presigned URLs are stateless bearer tokens until expiry)
+     - `/assets/*` (pre-compressed immutable static assets)
+     - `/media/*` (only with `RequireSignatureForAdHocTransforms = true` and an explicit `AllowedStores` allowlist scoped to a dedicated public store)
+   - **Block at the reverse proxy**: `/api/storage/stores`, `/api/storage/list/*`, `/api/storage/blobs/*`, `/api/storage/upload/*`, `/api/storage/presign`, `/api/storage/transfer`, `/api/storage/prefix/*`, `/api/storage/multipart/*`, `/health/storage`, and `/s3`.
+   - **Serve user-uploaded blobs from a dedicated origin/subdomain** (for example `files.example.com` instead of `app.example.com`) so application cookies and storage tokens are never shared with user uploads.
+
+3. **Public S3 gateway or public API (advanced)**
+   - Always place a reverse proxy/WAF with TLS, connection limits, and rate limiting in front.
+   - Set `RequireAuthForReads = true`, disable or protect `EnableHealth` (via `ConfigureHealthEndpoints`), wire real authorization on `ConfigureApiEndpoints` or `AuthorizeAsync`, scope S3 accounts via `S3Gateway.Credentials` (`AllowedBuckets`, `ReadOnly`), and lower `S3Gateway.MaxRequestBodyBytes` (for example `16-32 MiB`) to bound per-request memory usage.
