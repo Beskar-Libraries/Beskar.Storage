@@ -18,7 +18,7 @@ namespace Beskar.Storage.Extensions;
 /// </summary>
 public sealed class BeskarStorageBuilder
 {
-   private readonly List<Func<IServiceProvider, IBlobStore>> _storeFactories = [];
+   private readonly List<(Func<IServiceProvider, IBlobStore> Factory, bool Owned)> _storeFactories = [];
    private readonly List<StorageRoutingRule> _routingRules = [];
    private readonly List<StaticAssetSource> _staticAssetSources = [];
    private readonly List<Func<IServiceProvider, IStorageObserver>> _observerFactories = [];
@@ -68,7 +68,7 @@ public sealed class BeskarStorageBuilder
    public BeskarStorageBuilder AddStore(Func<IServiceProvider, IBlobStore> factory, bool isDefault = false, string? defaultNameHint = null)
    {
       ArgumentNullException.ThrowIfNull(factory);
-      _storeFactories.Add(factory);
+      _storeFactories.Add((factory, Owned: true));
 
       if ((isDefault || _defaultStoreName is null) && !string.IsNullOrWhiteSpace(defaultNameHint))
       {
@@ -82,7 +82,7 @@ public sealed class BeskarStorageBuilder
    public BeskarStorageBuilder AddStore(IBlobStore store, bool isDefault = false)
    {
       ArgumentNullException.ThrowIfNull(store);
-      _storeFactories.Add(_ => store);
+      _storeFactories.Add((_ => store, Owned: false));
 
       if (isDefault || _defaultStoreName is null)
       {
@@ -102,7 +102,7 @@ public sealed class BeskarStorageBuilder
          _defaultStoreName = options.Name;
       }
 
-      _storeFactories.Add(sp =>
+      _storeFactories.Add((sp =>
       {
          var effective = new LocalDiskBlobStoreOptions
          {
@@ -117,7 +117,7 @@ public sealed class BeskarStorageBuilder
          };
 
          return new LocalDiskBlobStore(effective);
-      });
+      }, Owned: true));
 
       return this;
    }
@@ -132,7 +132,7 @@ public sealed class BeskarStorageBuilder
          _defaultStoreName = opts.Name;
       }
 
-      _storeFactories.Add(sp =>
+      _storeFactories.Add((sp =>
       {
          var effective = new InMemoryBlobStoreOptions
          {
@@ -146,7 +146,7 @@ public sealed class BeskarStorageBuilder
          };
 
          return new InMemoryBlobStore(effective);
-      });
+      }, Owned: true));
 
       return this;
    }
@@ -161,7 +161,7 @@ public sealed class BeskarStorageBuilder
          _defaultStoreName = options.Name;
       }
 
-      _storeFactories.Add(sp =>
+      _storeFactories.Add((sp =>
       {
          var effective = new S3BlobStoreOptions
          {
@@ -187,7 +187,7 @@ public sealed class BeskarStorageBuilder
          };
 
          return new S3BlobStore(effective);
-      });
+      }, Owned: true));
 
       return this;
    }
@@ -283,41 +283,75 @@ public sealed class BeskarStorageBuilder
       Services.AddSingleton<IBlobStoreRouter>(sp =>
       {
          var stores = new List<IBlobStore>(storeFactories.Length);
+         var ownedStores = new List<IBlobStore>(storeFactories.Length);
 
-         for (var i = 0; i < storeFactories.Length; i++)
+         try
          {
-            stores.Add(storeFactories[i](sp));
-         }
-
-         if (stores.Count == 0)
-         {
-            stores.Add(new InMemoryBlobStore(new InMemoryBlobStoreOptions
+            for (var i = 0; i < storeFactories.Length; i++)
             {
-               Name = "default",
-               MimeInspector = sp.GetRequiredService<IMimeInspector>(),
-               PresignSigner = sp.GetService<IBlobPresignSigner>()
-            }));
+               var created = storeFactories[i].Factory(sp);
+               stores.Add(created);
+
+               if (storeFactories[i].Owned)
+               {
+                  ownedStores.Add(created);
+               }
+            }
+
+            if (stores.Count == 0)
+            {
+               var fallback = new InMemoryBlobStore(new InMemoryBlobStoreOptions
+               {
+                  Name = "default",
+                  MimeInspector = sp.GetRequiredService<IMimeInspector>(),
+                  PresignSigner = sp.GetService<IBlobPresignSigner>()
+               });
+               stores.Add(fallback);
+               ownedStores.Add(fallback);
+            }
+
+            var observers = new List<IStorageObserver>(observerFactories.Length);
+
+            for (var i = 0; i < observerFactories.Length; i++)
+            {
+               observers.Add(observerFactories[i](sp));
+            }
+
+            foreach (var diObserver in sp.GetServices<IStorageObserver>())
+            {
+               observers.Add(diObserver);
+            }
+
+            var resolvedDefault = !string.IsNullOrWhiteSpace(defaultStoreName) ? defaultStoreName : stores[0].Name;
+            return new BlobStoreRouter(
+               stores,
+               new BlobStoreRouterOptions
+               {
+                  DefaultStoreName = resolvedDefault,
+                  Rules = routingRules,
+                  Observers = observers
+               },
+               ownedStores);
          }
-
-         var observers = new List<IStorageObserver>(observerFactories.Length);
-
-         for (var i = 0; i < observerFactories.Length; i++)
+         catch
          {
-            observers.Add(observerFactories[i](sp));
+            for (var i = ownedStores.Count - 1; i >= 0; i--)
+            {
+               try
+               {
+                  if (ownedStores[i] is IDisposable d)
+                  {
+                     d.Dispose();
+                  }
+               }
+               catch
+               {
+                  // ignored
+               }
+            }
+
+            throw;
          }
-
-         foreach (var diObserver in sp.GetServices<IStorageObserver>())
-         {
-            observers.Add(diObserver);
-         }
-
-         var resolvedDefault = !string.IsNullOrWhiteSpace(defaultStoreName) ? defaultStoreName : stores[0].Name;
-         return new BlobStoreRouter(stores, new BlobStoreRouterOptions
-         {
-            DefaultStoreName = resolvedDefault,
-            Rules = routingRules,
-            Observers = observers
-         });
       });
 
       Services.AddSingleton<IBlobStore>(sp =>

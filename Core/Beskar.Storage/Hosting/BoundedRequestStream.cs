@@ -33,28 +33,32 @@ internal sealed class BoundedRequestStream : Stream
 
    public override int Read(byte[] buffer, int offset, int count)
    {
-      var read = _inner.Read(buffer, offset, count);
+      var capped = CapReadLength(count);
+      var read = _inner.Read(buffer, offset, capped);
       Track(read);
       return read;
    }
 
    public override int Read(Span<byte> buffer)
    {
-      var read = _inner.Read(buffer);
+      var capped = CapReadLength(buffer.Length);
+      var read = _inner.Read(buffer[..capped]);
       Track(read);
       return read;
    }
 
    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
    {
-      var read = await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+      var capped = CapReadLength(buffer.Length);
+      var read = await _inner.ReadAsync(buffer[..capped], cancellationToken).ConfigureAwait(false);
       Track(read);
       return read;
    }
 
    public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
    {
-      var read = await _inner.ReadAsync(buffer.AsMemory(offset, count), cancellationToken).ConfigureAwait(false);
+      var capped = CapReadLength(count);
+      var read = await _inner.ReadAsync(buffer.AsMemory(offset, capped), cancellationToken).ConfigureAwait(false);
       Track(read);
       return read;
    }
@@ -64,6 +68,24 @@ internal sealed class BoundedRequestStream : Stream
    public override void SetLength(long value) => throw new NotSupportedException();
 
    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+   private int CapReadLength(int requested)
+   {
+      if (requested <= 0)
+      {
+         return 0;
+      }
+
+      var remaining = _maxBytes - _totalRead;
+
+      if (remaining < 0)
+      {
+         throw new InvalidDataException("Request body exceeds configured maximum byte limit.");
+      }
+
+      var budget = remaining == long.MaxValue ? long.MaxValue : remaining + 1;
+      return (int)Math.Min(requested, budget);
+   }
 
    private void Track(int bytesRead)
    {

@@ -80,6 +80,9 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
    public IReadOnlyDictionary<string, MediaPreset> Presets => _presets;
 
    /// <inheritdoc />
+   public bool IsSigningEnabled => _urlSigner is not null || _options.RequireSignatureForAdHocTransforms;
+
+   /// <inheritdoc />
    public ValueTask<Result<ImageTransformOutput, StorageError>> GetOrCreatePresetAsync(
       string? storeName,
       BlobKey key,
@@ -236,72 +239,91 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
          return new(storeResult.Error);
       }
 
+      var normalizedSpec = NormalizeSpec(spec);
       var resolvedStore = storeResult.Success.Name;
       var routePrefix = _options.MediaRoutePrefix.TrimEnd('/');
       var encodedKey = EncodeKeyPath(key.Value);
-      var query = new List<string>(10);
+      var query = new List<string>(12);
 
       if (!string.IsNullOrEmpty(presetName))
       {
          query.Add($"preset={Uri.EscapeDataString(presetName)}");
       }
 
-      if (spec.Width is > 0)
+      if (normalizedSpec.Width is > 0)
       {
-         query.Add($"w={spec.Width.Value.ToString(CultureInfo.InvariantCulture)}");
+         query.Add($"w={normalizedSpec.Width.Value.ToString(CultureInfo.InvariantCulture)}");
       }
 
-      if (spec.Height is > 0)
+      if (normalizedSpec.Height is > 0)
       {
-         query.Add($"h={spec.Height.Value.ToString(CultureInfo.InvariantCulture)}");
+         query.Add($"h={normalizedSpec.Height.Value.ToString(CultureInfo.InvariantCulture)}");
       }
 
-      if (spec.Mode != ImageResizeMode.ScaleDown)
+      if (normalizedSpec.Mode != ImageResizeMode.ScaleDown)
       {
-         query.Add($"fit={spec.Mode.ToFastString().ToLowerInvariant()}");
+         query.Add($"fit={normalizedSpec.Mode.ToFastString().ToLowerInvariant()}");
       }
 
-      if (spec.Format != ImageOutputFormat.Original)
+      if (normalizedSpec.Format != ImageOutputFormat.Original)
       {
-         query.Add($"fmt={spec.Format.ToFastString().ToLowerInvariant()}");
+         query.Add($"fmt={normalizedSpec.Format.ToFastString().ToLowerInvariant()}");
       }
 
-      if (spec.Quality != 82)
+      if (normalizedSpec.Quality != 82)
       {
-         query.Add($"q={Math.Clamp(spec.Quality, 1, 100).ToString(CultureInfo.InvariantCulture)}");
+         query.Add($"q={normalizedSpec.Quality.ToString(CultureInfo.InvariantCulture)}");
       }
 
-      if (spec.Dpr > 1)
+      if (normalizedSpec.Dpr > 1)
       {
-         query.Add($"dpr={Math.Clamp(spec.Dpr, 1, 3).ToString(CultureInfo.InvariantCulture)}");
+         query.Add($"dpr={normalizedSpec.Dpr.ToString(CultureInfo.InvariantCulture)}");
       }
 
-      if (Math.Abs(spec.FocalX - 0.5) > 0.001 || Math.Abs(spec.FocalY - 0.5) > 0.001)
+      if (Math.Abs(normalizedSpec.FocalX - 0.5) > 0.0005 || Math.Abs(normalizedSpec.FocalY - 0.5) > 0.0005)
       {
-         query.Add($"fx={spec.FocalX.ToString("F3", CultureInfo.InvariantCulture)}");
-         query.Add($"fy={spec.FocalY.ToString("F3", CultureInfo.InvariantCulture)}");
+         query.Add($"fx={normalizedSpec.FocalX.ToString("F3", CultureInfo.InvariantCulture)}");
+         query.Add($"fy={normalizedSpec.FocalY.ToString("F3", CultureInfo.InvariantCulture)}");
       }
 
-      if (spec.Sharpen)
+      if (!normalizedSpec.StripMetadata)
+      {
+         query.Add("strip=0");
+      }
+
+      if (!normalizedSpec.AutoOrient)
+      {
+         query.Add("orient=0");
+      }
+
+      if (normalizedSpec.Sharpen)
       {
          query.Add("sharpen=1");
       }
 
-      if (spec.BlurSigma > 0.01)
+      if (normalizedSpec.BlurSigma >= 0.005)
       {
-         query.Add($"blur={Math.Clamp(spec.BlurSigma, 0.0, 50.0).ToString("F2", CultureInfo.InvariantCulture)}");
+         query.Add($"blur={normalizedSpec.BlurSigma.ToString("F2", CultureInfo.InvariantCulture)}");
       }
 
       if (_urlSigner is not null)
       {
-         long? expMs = expiresIn is not null ? (_timeProvider.GetUtcNow() + expiresIn.Value).ToUnixTimeMilliseconds() : null;
+         long? expMs = null;
 
-         if (expMs is not null)
+         if (expiresIn is not null)
          {
+            var now = _timeProvider.GetUtcNow();
+
+            if (expiresIn.Value > DateTimeOffset.MaxValue - now)
+            {
+               return new(StorageError.InvalidArgument("Transform URL expiry overflows DateTimeOffset range.", storeName, key.Value));
+            }
+
+            expMs = (now + expiresIn.Value).ToUnixTimeMilliseconds();
             query.Add($"exp={expMs.Value.ToString(CultureInfo.InvariantCulture)}");
          }
 
-         var sig = _urlSigner.ComputeSignature(resolvedStore, key, spec, presetName, expMs);
+         var sig = _urlSigner.ComputeSignature(resolvedStore, key, normalizedSpec, presetName, expMs);
          query.Add($"sig={sig}");
       }
 
@@ -319,6 +341,16 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
       long? expiresUnixMs)
    {
       ObjectDisposedException.ThrowIf(_disposed, this);
+      ArgumentNullException.ThrowIfNull(spec);
+
+      var specValidation = ValidateTransformSpec(spec, storeName, key.Value);
+
+      if (specValidation.Failed)
+      {
+         return specValidation;
+      }
+
+      var normalizedSpec = NormalizeSpec(spec);
 
       if (!string.IsNullOrEmpty(presetName))
       {
@@ -327,33 +359,63 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
             return new(StorageError.NotFound($"Media preset '{presetName}' is not registered.", storeName, key.Value));
          }
 
-         var matchesPresetExactly = spec.Width == preset.Transform.Width
-            && spec.Height == preset.Transform.Height
-            && spec.Mode == preset.Transform.Mode
-            && spec.Quality == preset.Transform.Quality
-            && spec.Dpr == preset.Transform.Dpr
-            && Math.Abs(spec.FocalX - preset.Transform.FocalX) < 0.001
-            && Math.Abs(spec.FocalY - preset.Transform.FocalY) < 0.001
-            && Math.Abs(spec.BlurSigma - preset.Transform.BlurSigma) < 0.001
-            && spec.Sharpen == preset.Transform.Sharpen;
+         var normalizedPreset = NormalizeSpec(preset.Transform);
+         var matchesPresetExactly = normalizedSpec.Width == normalizedPreset.Width
+            && normalizedSpec.Height == normalizedPreset.Height
+            && normalizedSpec.Mode == normalizedPreset.Mode
+            && normalizedSpec.Format == normalizedPreset.Format
+            && normalizedSpec.Quality == normalizedPreset.Quality
+            && normalizedSpec.Dpr == normalizedPreset.Dpr
+            && Math.Round(normalizedSpec.FocalX, 3) == Math.Round(normalizedPreset.FocalX, 3)
+            && Math.Round(normalizedSpec.FocalY, 3) == Math.Round(normalizedPreset.FocalY, 3)
+            && normalizedSpec.StripMetadata == normalizedPreset.StripMetadata
+            && normalizedSpec.AutoOrient == normalizedPreset.AutoOrient
+            && Math.Round(normalizedSpec.BlurSigma, 2) == Math.Round(normalizedPreset.BlurSigma, 2)
+            && normalizedSpec.Sharpen == normalizedPreset.Sharpen;
 
          if (matchesPresetExactly)
          {
-            if (_urlSigner is not null && !string.IsNullOrEmpty(signature))
+            if (expiresUnixMs is not null && string.IsNullOrEmpty(signature))
             {
-               return _urlSigner.Verify(storeName, key, spec, presetName, signature, expiresUnixMs);
+               return new(StorageError.SignatureInvalid("Expiry parameter requires a valid media transform signature.", storeName, key.Value));
+            }
+
+            if (!string.IsNullOrEmpty(signature))
+            {
+               if (_urlSigner is null)
+               {
+                  return new(StorageError.SignatureInvalid("Media transform URL signing is not configured.", storeName, key.Value));
+               }
+
+               return _urlSigner.Verify(storeName, key, normalizedSpec, presetName, signature, expiresUnixMs);
             }
 
             return new();
          }
       }
 
-      if (_urlSigner is not null && _options.RequireSignatureForAdHocTransforms)
+      if (_options.RequireSignatureForAdHocTransforms)
       {
-         return _urlSigner.Verify(storeName, key, spec, presetName, signature, expiresUnixMs);
+         if (_urlSigner is null)
+         {
+            return new(StorageError.Unauthorized("Ad-hoc media transforms require a configured TransformSigningKey.", storeName, key.Value));
+         }
+
+         return _urlSigner.Verify(storeName, key, normalizedSpec, presetName, signature, expiresUnixMs);
       }
 
-      if (_options.AllowedAdHocWidths is not null && spec.Width is not null && !_options.AllowedAdHocWidths.Contains(spec.Width.Value))
+      if (!string.IsNullOrEmpty(signature) || expiresUnixMs is not null)
+      {
+         if (_urlSigner is null)
+         {
+            return new(StorageError.SignatureInvalid("Media transform URL signing is not configured.", storeName, key.Value));
+         }
+
+         return _urlSigner.Verify(storeName, key, normalizedSpec, presetName, signature, expiresUnixMs);
+      }
+
+      if (_options.AllowedAdHocWidths is not null
+         && (normalizedSpec.Width is null || !_options.AllowedAdHocWidths.Contains(normalizedSpec.Width.Value)))
       {
          return new(StorageError.Unauthorized("Requested transform width is not in the configured allowlist.", storeName, key.Value));
       }
@@ -390,11 +452,30 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
 
       var readRes = await resolvedStore.OpenReadAsync(key, new BlobReadOptions { RangeStart = 0, RangeLength = 65536 }, ct).ConfigureAwait(false);
 
-      if (readRes.HasValue)
+      if (readRes.Failed)
       {
-         await using var handle = readRes.Success;
-         using var ms = new MemoryStream();
-         await handle.Content.CopyToAsync(ms, ct).ConfigureAwait(false);
+         return new(readRes.Error);
+      }
+
+      await using (var handle = readRes.Success)
+      {
+         using var ms = new MemoryStream(65536);
+         using var chunkOwner = new MemoryOwner<byte>(16384, clearArray: false);
+         var remaining = 65536;
+
+         while (remaining > 0)
+         {
+            var read = await handle.Content.ReadAsync(chunkOwner.Memory[..Math.Min(remaining, chunkOwner.Length)], ct).ConfigureAwait(false);
+
+            if (read == 0)
+            {
+               break;
+            }
+
+            ms.Write(chunkOwner.Span[..read]);
+            remaining -= read;
+         }
+
          var probe = _processor.Probe(ms.ToArray());
 
          if (probe.HasValue)
@@ -588,17 +669,19 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
 
       var probe = _processor.Probe(sourceBytes);
 
-      if (probe.HasValue)
+      if (probe.Failed)
       {
-         var totalPixels = (long)probe.Success.Width * probe.Success.Height;
+         return new(probe.Error with { StoreName = sourceStore.Name, Key = sourceKey.Value });
+      }
 
-         if (totalPixels > _options.MaxSourcePixels)
-         {
-            return new(StorageError.DecompressionBomb(
-               $"Image dimensions {probe.Success.Width.ToString(CultureInfo.InvariantCulture)}x{probe.Success.Height.ToString(CultureInfo.InvariantCulture)} exceed maximum pixel limit of {_options.MaxSourcePixels.ToString(CultureInfo.InvariantCulture)}.",
-               sourceStore.Name,
-               sourceKey.Value));
-         }
+      var totalPixels = (long)probe.Success.Width * probe.Success.Height;
+
+      if (totalPixels > _options.MaxSourcePixels)
+      {
+         return new(StorageError.DecompressionBomb(
+            $"Image dimensions {probe.Success.Width.ToString(CultureInfo.InvariantCulture)}x{probe.Success.Height.ToString(CultureInfo.InvariantCulture)} exceed maximum pixel limit of {_options.MaxSourcePixels.ToString(CultureInfo.InvariantCulture)}.",
+            sourceStore.Name,
+            sourceKey.Value));
       }
 
       await _concurrencyGate.WaitAsync(ct).ConfigureAwait(false);
@@ -651,7 +734,8 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
       }
 
       await using var handle = read.Success;
-      using var ms = new MemoryStream((int)Math.Min(handle.Metadata.ContentLength, int.MaxValue));
+      var capacity = handle.Metadata.ContentLength > 0 ? (int)Math.Min(handle.Metadata.ContentLength, 1024 * 1024) : 0;
+      using var ms = new MemoryStream(capacity);
       await handle.Content.CopyToAsync(ms, ct).ConfigureAwait(false);
       var bytes = ms.ToArray();
 
@@ -701,6 +785,17 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
          return new(StorageError.InvalidArgument("Transform width and height must be positive.", storeName, key));
       }
 
+      if (!Enum.IsDefined(spec.Mode) || !Enum.IsDefined(spec.Format))
+      {
+         return new(StorageError.InvalidArgument("Unsupported image resize mode or output format.", storeName, key));
+      }
+
+      if (double.IsNaN(spec.FocalX) || double.IsInfinity(spec.FocalX) || spec.FocalX is < 0.0 or > 1.0
+         || double.IsNaN(spec.FocalY) || double.IsInfinity(spec.FocalY) || spec.FocalY is < 0.0 or > 1.0)
+      {
+         return new(StorageError.InvalidArgument("Focal point coordinates must be finite values between 0.0 and 1.0.", storeName, key));
+      }
+
       if (double.IsNaN(spec.BlurSigma) || double.IsInfinity(spec.BlurSigma) || spec.BlurSigma is < 0.0 or > 50.0)
       {
          return new(StorageError.InvalidArgument("BlurSigma must be between 0.0 and 50.0.", storeName, key));
@@ -708,7 +803,7 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
 
       var effectiveDpr = Math.Clamp(spec.Dpr, 1, 3);
 
-      if (spec.Width is not null && spec.Width.Value * effectiveDpr > _options.MaxOutputWidth)
+      if (spec.Width is not null && (long)spec.Width.Value * effectiveDpr > _options.MaxOutputWidth)
       {
          return new(StorageError.InvalidArgument(
             $"Requested output width exceeds maximum of {_options.MaxOutputWidth.ToString(CultureInfo.InvariantCulture)}px.",
@@ -716,7 +811,7 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
             key));
       }
 
-      if (spec.Height is not null && spec.Height.Value * effectiveDpr > _options.MaxOutputHeight)
+      if (spec.Height is not null && (long)spec.Height.Value * effectiveDpr > _options.MaxOutputHeight)
       {
          return new(StorageError.InvalidArgument(
             $"Requested output height exceeds maximum of {_options.MaxOutputHeight.ToString(CultureInfo.InvariantCulture)}px.",
@@ -726,6 +821,16 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
 
       return new();
    }
+
+   private static ImageTransformSpec NormalizeSpec(ImageTransformSpec spec)
+      => spec with
+      {
+         Quality = Math.Clamp(spec.Quality, 1, 100),
+         Dpr = Math.Clamp(spec.Dpr, 1, 3),
+         FocalX = Math.Clamp(spec.FocalX, 0.0, 1.0),
+         FocalY = Math.Clamp(spec.FocalY, 0.0, 1.0),
+         BlurSigma = double.IsNaN(spec.BlurSigma) || double.IsInfinity(spec.BlurSigma) ? 0.0 : Math.Clamp(spec.BlurSigma, 0.0, 50.0)
+      };
 
    private string BuildDerivativePrefix(string sourceStoreName, BlobKey sourceKey)
    {

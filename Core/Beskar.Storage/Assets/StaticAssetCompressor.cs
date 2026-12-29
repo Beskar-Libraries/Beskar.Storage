@@ -46,12 +46,14 @@ public static class StaticAssetCompressor
          return null;
       }
 
+      var clampedQuality = Math.Clamp(quality, 0, 11);
+      var clampedWindow = Math.Clamp(window, 10, 24);
       var maxLen = BrotliEncoder.GetMaxCompressedLength(raw.Length);
       var rented = ArrayPool<byte>.Shared.Rent(maxLen);
 
       try
       {
-         if (!BrotliEncoder.TryCompress(raw, rented, out var written, quality, window) || written >= raw.Length)
+         if (!BrotliEncoder.TryCompress(raw, rented, out var written, clampedQuality, clampedWindow) || written >= raw.Length)
          {
             return null;
          }
@@ -74,12 +76,13 @@ public static class StaticAssetCompressor
          return null;
       }
 
+      var clampedLevel = Math.Clamp(level, 1, 22);
       var maxLen = Compressor.GetCompressBound(raw.Length);
       var rented = ArrayPool<byte>.Shared.Rent(maxLen);
 
       try
       {
-         using var compressor = new Compressor(level);
+         using var compressor = new Compressor(clampedLevel);
          var written = compressor.Wrap(raw, rented.AsSpan(0, maxLen));
 
          if (written >= raw.Length)

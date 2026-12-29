@@ -48,6 +48,16 @@ public sealed class StorageHostOptions
    /// <summary>Gets or sets a value indicating whether media transform endpoints require authentication (defaults to <see langword="false"/>).</summary>
    public bool RequireAuthForMedia { get; init; }
 
+   /// <summary>
+   /// Gets or sets whether the responsive media-set metadata endpoint (<c>-set</c>) requires authentication.
+   /// When <see langword="null"/> (default), authentication is enforced whenever <see cref="RequireAuthForMedia"/> is <see langword="true"/>
+   /// or when the configured <c>IMediaPipeline</c> has URL signing enabled.
+   /// </summary>
+   public bool? RequireAuthForMediaSet { get; init; }
+
+   /// <summary>Gets or sets a value indicating whether clients may send <c>X-Beskar-Verify-Mime: false</c> to skip server-side MIME verification (defaults to <see langword="false"/>).</summary>
+   public bool AllowClientMimeVerificationBypass { get; init; }
+
    /// <summary>Gets or sets an optional allowlist of store names permitted on media endpoints.</summary>
    public IReadOnlySet<string>? MediaAllowedStores { get; init; }
 

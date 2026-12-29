@@ -47,15 +47,29 @@ public static class AcceptEncodingNegotiator
          if (semi >= 0)
          {
             token = item[..semi].Trim();
-            var param = item[(semi + 1)..].Trim();
+            var paramRest = item[(semi + 1)..];
+            var invalidQ = false;
 
-            if (param.StartsWith("q=", StringComparison.OrdinalIgnoreCase))
+            while (!paramRest.IsEmpty)
             {
-               if (!double.TryParse(param[2..].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out q)
-                  || double.IsNaN(q) || q < 0 || q > 1)
+               var nextSemi = paramRest.IndexOf(';');
+               var param = (nextSemi >= 0 ? paramRest[..nextSemi] : paramRest).Trim();
+               paramRest = nextSemi >= 0 ? paramRest[(nextSemi + 1)..] : [];
+
+               if (param.StartsWith("q=", StringComparison.OrdinalIgnoreCase))
                {
-                  continue;
+                  if (!double.TryParse(param[2..].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out q)
+                     || double.IsNaN(q) || double.IsInfinity(q) || q < 0 || q > 1)
+                  {
+                     invalidQ = true;
+                     break;
+                  }
                }
+            }
+
+            if (invalidQ)
+            {
+               continue;
             }
          }
          else

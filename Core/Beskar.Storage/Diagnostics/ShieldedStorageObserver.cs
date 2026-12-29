@@ -12,19 +12,19 @@ public sealed class ShieldedStorageObserver : IStorageObserver
    /// <summary>Gets a no-op observer instance.</summary>
    public static ShieldedStorageObserver Empty { get; } = new([]);
 
-   private readonly IReadOnlyList<IStorageObserver> _observers;
+   private readonly IStorageObserver[] _observers;
 
    /// <summary>Initializes a new <see cref="ShieldedStorageObserver"/> wrapping <paramref name="observers"/>.</summary>
    public ShieldedStorageObserver(IReadOnlyList<IStorageObserver> observers)
    {
       ArgumentNullException.ThrowIfNull(observers);
-      _observers = observers;
+      _observers = [.. observers];
    }
 
    /// <inheritdoc />
    public async ValueTask OnEventAsync(StorageEvent storageEvent, CancellationToken ct = default)
    {
-      for (var i = 0; i < _observers.Count; i++)
+      for (var i = 0; i < _observers.Length; i++)
       {
          try
          {

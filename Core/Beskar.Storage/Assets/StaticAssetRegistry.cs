@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Security.Cryptography;
+using Beskar.Memory.Owners;
 using Beskar.Storage.Contracts.Enums;
 using Beskar.Storage.Contracts.Interfaces;
 using Beskar.Storage.Contracts.Models;
@@ -19,6 +20,7 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
    private readonly List<FileSystemWatcher> _watchers = [];
    private readonly SemaphoreSlim _refreshLock = new(1, 1);
    private int _watcherRefreshScheduled;
+   private int _watcherRefreshDirty;
    private volatile Snapshot _snapshot = Snapshot.Empty;
    private volatile bool _disposed;
 
@@ -208,6 +210,17 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
       }
 
       _watchers.Clear();
+
+      try
+      {
+         _refreshLock.Wait();
+         _refreshLock.Release();
+      }
+      catch (ObjectDisposedException)
+      {
+         // ignored
+      }
+
       _refreshLock.Dispose();
    }
 
@@ -223,11 +236,14 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
          return;
       }
 
-      var root = Path.GetFullPath(source.PhysicalDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-      var rootWithSep = root + Path.DirectorySeparatorChar;
+      var rawRoot = Path.GetFullPath(source.PhysicalDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+      var realRoot = ResolveRealDirectoryPath(rawRoot);
+      var realRootWithSep = realRoot + Path.DirectorySeparatorChar;
       var pathCompare = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+      var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+      var visitedDirs = new HashSet<string>(comparer) { realRoot };
       var pendingDirs = new Queue<string>();
-      pendingDirs.Enqueue(root);
+      pendingDirs.Enqueue(rawRoot);
 
       while (pendingDirs.Count > 0)
       {
@@ -243,7 +259,12 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
                continue;
             }
 
-            if (!_options.FollowExternalSymlinks && IsExternalDirectorySymlink(subDir, root, rootWithSep, pathCompare))
+            if (!TryValidateDirectoryTarget(subDir, realRoot, realRootWithSep, pathCompare, _options.FollowExternalSymlinks, _options.IncludeDotFiles, out var realTarget))
+            {
+               continue;
+            }
+
+            if (!visitedDirs.Add(realTarget))
             {
                continue;
             }
@@ -254,31 +275,178 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
          foreach (var filePath in Directory.EnumerateFiles(currentDir))
          {
             ct.ThrowIfCancellationRequested();
-            var relative = Path.GetRelativePath(root, filePath).Replace('\\', '/');
+            var relative = Path.GetRelativePath(rawRoot, filePath).Replace('\\', '/');
 
             if (!_options.IncludeDotFiles && HasDotSegment(relative))
             {
                continue;
             }
 
-            if (!_options.FollowExternalSymlinks && IsExternalFileSymlink(filePath, rootWithSep, pathCompare))
+            if (!TryValidateFileTarget(filePath, realRoot, realRootWithSep, pathCompare, _options.FollowExternalSymlinks, _options.IncludeDotFiles, out var realFilePath))
             {
                continue;
             }
 
-            var info = new FileInfo(filePath);
+            var bytes = await TryReadBoundedFileAsync(realFilePath, _options.MaxCachedAssetBytes, ct).ConfigureAwait(false);
 
-            if (info.Length > _options.MaxCachedAssetBytes)
+            if (bytes is null)
             {
                continue;
             }
 
+            var lastWrite = File.GetLastWriteTimeUtc(realFilePath);
             var logicalPath = CombineUrlPath(urlPrefix, relative);
-            var bytes = await File.ReadAllBytesAsync(filePath, ct).ConfigureAwait(false);
-            var entry = BuildAssetEntry(logicalPath, bytes, info.LastWriteTimeUtc, AssetSourceKind.PhysicalDisk);
+            var entry = BuildAssetEntry(logicalPath, bytes, lastWrite, AssetSourceKind.PhysicalDisk);
             RegisterEntry(entry, byLogical, byFingerprinted);
          }
       }
+   }
+
+   private static string ResolveRealDirectoryPath(string fullPath)
+   {
+      try
+      {
+         var resolved = Directory.ResolveLinkTarget(fullPath, returnFinalTarget: true);
+         var path = resolved is not null ? Path.GetFullPath(resolved.FullName) : fullPath;
+         return path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+      }
+      catch
+      {
+         // ignored
+         return fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+      }
+   }
+
+   private static bool TryValidateDirectoryTarget(
+      string dirPath,
+      string realRoot,
+      string realRootWithSep,
+      StringComparison comparison,
+      bool followExternalSymlinks,
+      bool includeDotFiles,
+      out string realTarget)
+   {
+      realTarget = string.Empty;
+
+      try
+      {
+         var resolved = Directory.ResolveLinkTarget(dirPath, returnFinalTarget: true);
+         var targetFull = Path.GetFullPath(resolved is not null ? resolved.FullName : dirPath)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+         var insideRoot = string.Equals(targetFull, realRoot, comparison) || targetFull.StartsWith(realRootWithSep, comparison);
+
+         if (!followExternalSymlinks && !insideRoot)
+         {
+            return false;
+         }
+
+         if (!includeDotFiles && insideRoot && !string.Equals(targetFull, realRoot, comparison))
+         {
+            var relTarget = Path.GetRelativePath(realRoot, targetFull).Replace('\\', '/');
+
+            if (HasDotSegment(relTarget))
+            {
+               return false;
+            }
+         }
+
+         realTarget = targetFull;
+         return true;
+      }
+      catch
+      {
+         // ignored
+         return false;
+      }
+   }
+
+   private static bool TryValidateFileTarget(
+      string filePath,
+      string realRoot,
+      string realRootWithSep,
+      StringComparison comparison,
+      bool followExternalSymlinks,
+      bool includeDotFiles,
+      out string realFilePath)
+   {
+      realFilePath = string.Empty;
+
+      try
+      {
+         var resolved = File.ResolveLinkTarget(filePath, returnFinalTarget: true);
+         var targetFull = Path.GetFullPath(resolved is not null ? resolved.FullName : filePath);
+         var insideRoot = targetFull.StartsWith(realRootWithSep, comparison);
+
+         if (!followExternalSymlinks && !insideRoot)
+         {
+            return false;
+         }
+
+         if (!includeDotFiles && insideRoot)
+         {
+            var relTarget = Path.GetRelativePath(realRoot, targetFull).Replace('\\', '/');
+
+            if (HasDotSegment(relTarget))
+            {
+               return false;
+            }
+         }
+
+         realFilePath = targetFull;
+         return true;
+      }
+      catch
+      {
+         // ignored
+         return false;
+      }
+   }
+
+   private static async ValueTask<byte[]?> TryReadBoundedFileAsync(string path, long maxBytes, CancellationToken ct)
+   {
+      if (maxBytes < 0)
+      {
+         return null;
+      }
+
+      var effectiveMax = (int)Math.Min(maxBytes, int.MaxValue);
+      await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536, FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+      if (fs.Length > effectiveMax)
+      {
+         return null;
+      }
+
+      return await TryReadBoundedStreamAsync(fs, effectiveMax, (int)Math.Min(fs.Length, 65536), ct).ConfigureAwait(false);
+   }
+
+   private static async ValueTask<byte[]?> TryReadBoundedStreamAsync(Stream stream, int maxBytes, int initialCapacity, CancellationToken ct)
+   {
+      using var ms = new MemoryStream(Math.Clamp(initialCapacity, 0, Math.Min(maxBytes, 65536)));
+      using var buffer = new MemoryOwner<byte>(Math.Min(65536, Math.Max(4096, maxBytes + 1)), clearArray: false);
+      long total = 0;
+
+      while (true)
+      {
+         var read = await stream.ReadAsync(buffer.Memory, ct).ConfigureAwait(false);
+
+         if (read == 0)
+         {
+            break;
+         }
+
+         total += read;
+
+         if (total > maxBytes)
+         {
+            return null;
+         }
+
+         ms.Write(buffer.Span[..read]);
+      }
+
+      return ms.ToArray();
    }
 
    private static bool HasDotSegment(string relativeUnixPath)
@@ -298,48 +466,6 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
       }
 
       return false;
-   }
-
-   private static bool IsExternalDirectorySymlink(string dirPath, string root, string rootWithSep, StringComparison comparison)
-   {
-      try
-      {
-         var resolved = Directory.ResolveLinkTarget(dirPath, returnFinalTarget: true);
-
-         if (resolved is null)
-         {
-            return false;
-         }
-
-         var targetFull = Path.GetFullPath(resolved.FullName).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-         return !string.Equals(targetFull, root, comparison) && !targetFull.StartsWith(rootWithSep, comparison);
-      }
-      catch
-      {
-         // ignored
-         return true;
-      }
-   }
-
-   private static bool IsExternalFileSymlink(string filePath, string rootWithSep, StringComparison comparison)
-   {
-      try
-      {
-         var resolved = File.ResolveLinkTarget(filePath, returnFinalTarget: true);
-
-         if (resolved is null)
-         {
-            return false;
-         }
-
-         var targetFull = Path.GetFullPath(resolved.FullName);
-         return !targetFull.StartsWith(rootWithSep, comparison);
-      }
-      catch
-      {
-         // ignored
-         return true;
-      }
    }
 
    private void IndexEmbeddedResources(
@@ -436,15 +562,21 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
             }
 
             await using var handle = read.Success;
-            using var ms = new MemoryStream((int)meta.ContentLength);
-            await handle.Content.CopyToAsync(ms, ct).ConfigureAwait(false);
+            var maxBytes = (int)Math.Min(_options.MaxCachedAssetBytes, int.MaxValue);
+            var initialCap = meta.ContentLength > 0 ? (int)Math.Min(meta.ContentLength, 65536) : 0;
+            var bytes = await TryReadBoundedStreamAsync(handle.Content, maxBytes, initialCap, ct).ConfigureAwait(false);
+
+            if (bytes is null)
+            {
+               continue;
+            }
 
             var relative = !string.IsNullOrEmpty(prefix) && meta.Key.Value.StartsWith(prefix, StringComparison.Ordinal)
                ? meta.Key.Value[prefix.Length..].TrimStart('/')
                : meta.Key.Value;
 
             var logicalPath = CombineUrlPath(urlPrefix, relative);
-            var entry = BuildAssetEntry(logicalPath, ms.ToArray(), meta.LastModifiedUtc, AssetSourceKind.BlobStore, meta.ContentType);
+            var entry = BuildAssetEntry(logicalPath, bytes, meta.LastModifiedUtc, AssetSourceKind.BlobStore, meta.ContentType);
             RegisterEntry(entry, byLogical, byFingerprinted);
          }
 
@@ -472,6 +604,11 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
 
       foreach (var pair in source.InMemoryFiles)
       {
+         if (pair.Value.Length > _options.MaxCachedAssetBytes)
+         {
+            continue;
+         }
+
          var logicalPath = CombineUrlPath(urlPrefix, pair.Key);
          var entry = BuildAssetEntry(logicalPath, pair.Value.ToArray(), now, AssetSourceKind.InMemory);
          RegisterEntry(entry, byLogical, byFingerprinted);
@@ -540,6 +677,12 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
       Dictionary<string, AssetEntry> byLogical,
       Dictionary<string, AssetEntry> byFingerprinted)
    {
+      if (byLogical.TryGetValue(entry.Descriptor.LogicalPath, out var existing)
+         && !string.Equals(existing.Descriptor.FingerprintedPath, entry.Descriptor.FingerprintedPath, StringComparison.OrdinalIgnoreCase))
+      {
+         byFingerprinted.Remove(existing.Descriptor.FingerprintedPath);
+      }
+
       byLogical[entry.Descriptor.LogicalPath] = entry;
       byFingerprinted[entry.Descriptor.FingerprintedPath] = entry;
    }
@@ -565,7 +708,14 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
 
          FileSystemEventHandler onChanged = (_, _) =>
          {
-            if (_disposed || Interlocked.Exchange(ref _watcherRefreshScheduled, 1) != 0)
+            if (_disposed)
+            {
+               return;
+            }
+
+            Volatile.Write(ref _watcherRefreshDirty, 1);
+
+            if (Interlocked.Exchange(ref _watcherRefreshScheduled, 1) != 0)
             {
                return;
             }
@@ -574,11 +724,14 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
             {
                try
                {
-                  await Task.Delay(TimeSpan.FromMilliseconds(75), _timeProvider, CancellationToken.None).ConfigureAwait(false);
-
-                  if (!_disposed)
+                  while (!_disposed && Interlocked.Exchange(ref _watcherRefreshDirty, 0) != 0)
                   {
-                     await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
+                     await Task.Delay(TimeSpan.FromMilliseconds(75), _timeProvider, CancellationToken.None).ConfigureAwait(false);
+
+                     if (!_disposed)
+                     {
+                        await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
+                     }
                   }
                }
                catch
@@ -588,6 +741,30 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
                finally
                {
                   Volatile.Write(ref _watcherRefreshScheduled, 0);
+
+                  if (!_disposed && Volatile.Read(ref _watcherRefreshDirty) != 0
+                     && Interlocked.Exchange(ref _watcherRefreshScheduled, 1) == 0)
+                  {
+                     _ = Task.Run(async () =>
+                     {
+                        try
+                        {
+                           if (!_disposed)
+                           {
+                              Volatile.Write(ref _watcherRefreshDirty, 0);
+                              await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
+                           }
+                        }
+                        catch
+                        {
+                           // ignored
+                        }
+                        finally
+                        {
+                           Volatile.Write(ref _watcherRefreshScheduled, 0);
+                        }
+                     });
+                  }
                }
             });
          };
