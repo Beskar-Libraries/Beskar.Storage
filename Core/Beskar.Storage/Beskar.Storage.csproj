@@ -2,7 +2,7 @@
 
    <PropertyGroup>
       <Title>Beskar.Storage</Title>
-      <Description>Unified .NET 11 blob storage swapping cleanly between Local Disk (1-binary), zero-SDK S3/R2/MinIO SigV4, multi-store routing, magic-byte MIME verification, HMAC and SigV4 presigned URLs, pre-compressed Brotli/Zstd static assets, framework-agnostic HTTP dispatch, pure-managed zero-CVE PNG imaging, and cached responsive media pipelines.</Description>
+      <Description>Unified .NET 11 blob storage swapping cleanly between Local Disk (1-binary), zero-SDK S3/R2/MinIO SigV4, multi-store routing, magic-byte MIME verification, HMAC and SigV4 presigned URLs, pre-compressed Brotli/Zstd static assets, framework-agnostic HTTP dispatch, and a cached responsive media pipeline with pluggable IImageProcessor support.</Description>
       <IsPackable>true</IsPackable>
       <GenerateDocumentationFile>true</GenerateDocumentationFile>
       <IsAotCompatible>true</IsAotCompatible>
