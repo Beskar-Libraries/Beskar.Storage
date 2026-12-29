@@ -305,24 +305,62 @@ internal static partial class StorageServerConfigurator
    {
       var presignHex = NonEmpty(storageConfig["PresignSecretHex"]);
 
-      if (presignHex is null || string.Equals(presignHex, DevPresignSecretHex, StringComparison.OrdinalIgnoreCase))
+      if (presignHex is null
+         || presignHex.Length < 64
+         || string.Equals(presignHex, DevPresignSecretHex, StringComparison.OrdinalIgnoreCase))
       {
          return true;
       }
 
-      if (webHostOptions.EnableS3Gateway && webHostOptions.S3Gateway is not null)
+      var mediaSecretHex = NonEmpty(storageConfig["MediaTransformSecretHex"]);
+
+      if (mediaSecretHex is not null
+         && (mediaSecretHex.Length < 64
+            || string.Equals(mediaSecretHex, DevPresignSecretHex, StringComparison.OrdinalIgnoreCase)))
       {
-         if (string.Equals(webHostOptions.S3Gateway.SecretAccessKey, DevS3Secret, StringComparison.Ordinal))
+         return true;
+      }
+
+      if (webHostOptions.EnableS3Gateway)
+      {
+         if (webHostOptions.S3Gateway is null)
          {
             return true;
          }
 
-         for (var i = 0; i < webHostOptions.S3Gateway.Credentials.Count; i++)
+         var hasAnyCredential = false;
+
+         if (!string.IsNullOrWhiteSpace(webHostOptions.S3Gateway.AccessKeyId)
+            || !string.IsNullOrWhiteSpace(webHostOptions.S3Gateway.SecretAccessKey))
          {
-            if (string.Equals(webHostOptions.S3Gateway.Credentials[i].SecretAccessKey, DevS3Secret, StringComparison.Ordinal))
+            hasAnyCredential = true;
+
+            if (string.IsNullOrWhiteSpace(webHostOptions.S3Gateway.AccessKeyId)
+               || string.IsNullOrWhiteSpace(webHostOptions.S3Gateway.SecretAccessKey)
+               || webHostOptions.S3Gateway.SecretAccessKey.Length < 16
+               || string.Equals(webHostOptions.S3Gateway.SecretAccessKey, DevS3Secret, StringComparison.OrdinalIgnoreCase))
             {
                return true;
             }
+         }
+
+         for (var i = 0; i < webHostOptions.S3Gateway.Credentials.Count; i++)
+         {
+            hasAnyCredential = true;
+            var cred = webHostOptions.S3Gateway.Credentials[i];
+
+            if (string.IsNullOrWhiteSpace(cred.AccessKeyId)
+               || string.IsNullOrWhiteSpace(cred.SecretAccessKey)
+               || cred.SecretAccessKey.Length < 16
+               || string.Equals(cred.SecretAccessKey, DevS3Secret, StringComparison.OrdinalIgnoreCase))
+            {
+               return true;
+            }
+         }
+
+         if (!hasAnyCredential)
+         {
+            return true;
          }
       }
 

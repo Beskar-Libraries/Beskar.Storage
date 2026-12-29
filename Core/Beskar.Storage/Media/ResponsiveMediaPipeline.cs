@@ -32,7 +32,7 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
    private readonly SemaphoreSlim _concurrencyGate;
    private readonly KeyedAsyncLockTable _singleFlightLocks = new(256);
    private readonly TimeProvider _timeProvider;
-   private bool _disposed;
+   private int _disposed;
 
    /// <summary>Initializes a new <see cref="ResponsiveMediaPipeline"/>.</summary>
    public ResponsiveMediaPipeline(
@@ -47,6 +47,13 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
       _router = router;
       _processor = processor;
       _options = options ?? new MediaPipelineOptions();
+
+      var cachePrefix = _options.DerivativeCacheKeyPrefix.Trim('/');
+
+      if (string.IsNullOrEmpty(cachePrefix) || BlobKey.TryCreate($"{cachePrefix}/probe.bin").Failed)
+      {
+         throw new ArgumentException("DerivativeCacheKeyPrefix must be a non-empty valid blob key prefix.", nameof(options));
+      }
       _distributedCoordinator = distributedCoordinator;
       _timeProvider = _options.TimeProvider ?? TimeProvider.System;
       _concurrencyGate = new SemaphoreSlim(Math.Max(1, _options.MaxConcurrentTransforms));
@@ -90,7 +97,7 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
       string? acceptHeader = null,
       CancellationToken ct = default)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
       if (!_presets.TryGetValue(presetName, out var preset))
       {
@@ -109,7 +116,7 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
       string? acceptHeader = null,
       CancellationToken ct = default)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
       ArgumentNullException.ThrowIfNull(spec);
 
       var specValidation = ValidateTransformSpec(spec, storeName, key.Value);
@@ -157,15 +164,7 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
          spec.Format,
          _processor.SupportedOutputFormats);
 
-      var effectiveSpec = spec with
-      {
-         Format = resolvedFormat,
-         Quality = Math.Clamp(spec.Quality, 1, 100),
-         Dpr = Math.Clamp(spec.Dpr, 1, 3),
-         FocalX = Math.Clamp(spec.FocalX, 0.0, 1.0),
-         FocalY = Math.Clamp(spec.FocalY, 0.0, 1.0),
-         BlurSigma = double.IsNaN(spec.BlurSigma) || double.IsInfinity(spec.BlurSigma) ? 0.0 : Math.Clamp(spec.BlurSigma, 0.0, 50.0)
-      };
+      var effectiveSpec = NormalizeSpec(spec with { Format = resolvedFormat });
 
       var cacheKey = BuildDerivativeCacheKey(sourceStore.Name, key, sourceMeta.ETag, effectiveSpec);
       var cached = await TryReadCachedDerivativeAsync(cacheStore, cacheKey, ct).ConfigureAwait(false);
@@ -201,12 +200,12 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
                   return new Result<ImageTransformOutput, StorageError>(distRecheck);
                }
 
-               return await GenerateAndCacheAsync(sourceStore, cacheStore, key, cacheKey, effectiveSpec, innerCt).ConfigureAwait(false);
+               return await GenerateAndCacheAsync(sourceStore, cacheStore, key, sourceMeta.ETag, cacheKey, effectiveSpec, innerCt).ConfigureAwait(false);
             },
             ct).ConfigureAwait(false);
       }
 
-      return await GenerateAndCacheAsync(sourceStore, cacheStore, key, cacheKey, effectiveSpec, ct).ConfigureAwait(false);
+      return await GenerateAndCacheAsync(sourceStore, cacheStore, key, sourceMeta.ETag, cacheKey, effectiveSpec, ct).ConfigureAwait(false);
    }
 
    /// <inheritdoc />
@@ -217,7 +216,7 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
       string? presetName = null,
       TimeSpan? expiresIn = null)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
       ArgumentNullException.ThrowIfNull(spec);
 
       var specValidation = ValidateTransformSpec(spec, storeName, key.Value);
@@ -240,6 +239,9 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
       }
 
       var normalizedSpec = NormalizeSpec(spec);
+      var baselineSpec = !string.IsNullOrEmpty(presetName) && _presets.TryGetValue(presetName, out var basePreset)
+         ? NormalizeSpec(basePreset.Transform)
+         : new ImageTransformSpec();
       var resolvedStore = storeResult.Success.Name;
       var routePrefix = _options.MediaRoutePrefix.TrimEnd('/');
       var encodedKey = EncodeKeyPath(key.Value);
@@ -260,48 +262,48 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
          query.Add($"h={normalizedSpec.Height.Value.ToString(CultureInfo.InvariantCulture)}");
       }
 
-      if (normalizedSpec.Mode != ImageResizeMode.ScaleDown)
+      if (normalizedSpec.Mode != baselineSpec.Mode)
       {
          query.Add($"fit={normalizedSpec.Mode.ToFastString().ToLowerInvariant()}");
       }
 
-      if (normalizedSpec.Format != ImageOutputFormat.Original)
+      if (normalizedSpec.Format != baselineSpec.Format)
       {
          query.Add($"fmt={normalizedSpec.Format.ToFastString().ToLowerInvariant()}");
       }
 
-      if (normalizedSpec.Quality != 82)
+      if (normalizedSpec.Quality != baselineSpec.Quality)
       {
          query.Add($"q={normalizedSpec.Quality.ToString(CultureInfo.InvariantCulture)}");
       }
 
-      if (normalizedSpec.Dpr > 1)
+      if (normalizedSpec.Dpr != baselineSpec.Dpr)
       {
          query.Add($"dpr={normalizedSpec.Dpr.ToString(CultureInfo.InvariantCulture)}");
       }
 
-      if (Math.Abs(normalizedSpec.FocalX - 0.5) > 0.0005 || Math.Abs(normalizedSpec.FocalY - 0.5) > 0.0005)
+      if (Math.Abs(normalizedSpec.FocalX - baselineSpec.FocalX) > 0.0005 || Math.Abs(normalizedSpec.FocalY - baselineSpec.FocalY) > 0.0005)
       {
          query.Add($"fx={normalizedSpec.FocalX.ToString("F3", CultureInfo.InvariantCulture)}");
          query.Add($"fy={normalizedSpec.FocalY.ToString("F3", CultureInfo.InvariantCulture)}");
       }
 
-      if (!normalizedSpec.StripMetadata)
+      if (normalizedSpec.StripMetadata != baselineSpec.StripMetadata)
       {
-         query.Add("strip=0");
+         query.Add(normalizedSpec.StripMetadata ? "strip=1" : "strip=0");
       }
 
-      if (!normalizedSpec.AutoOrient)
+      if (normalizedSpec.AutoOrient != baselineSpec.AutoOrient)
       {
-         query.Add("orient=0");
+         query.Add(normalizedSpec.AutoOrient ? "orient=1" : "orient=0");
       }
 
-      if (normalizedSpec.Sharpen)
+      if (normalizedSpec.Sharpen != baselineSpec.Sharpen)
       {
-         query.Add("sharpen=1");
+         query.Add(normalizedSpec.Sharpen ? "sharpen=1" : "sharpen=0");
       }
 
-      if (normalizedSpec.BlurSigma >= 0.005)
+      if (Math.Abs(normalizedSpec.BlurSigma - baselineSpec.BlurSigma) >= 0.005)
       {
          query.Add($"blur={normalizedSpec.BlurSigma.ToString("F2", CultureInfo.InvariantCulture)}");
       }
@@ -340,7 +342,7 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
       string? signature,
       long? expiresUnixMs)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
       ArgumentNullException.ThrowIfNull(spec);
 
       var specValidation = ValidateTransformSpec(spec, storeName, key.Value);
@@ -432,7 +434,7 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
       TimeSpan? expiresIn = null,
       CancellationToken ct = default)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
       if (!_presets.TryGetValue(presetName, out var preset))
       {
@@ -527,7 +529,8 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
 
             if (preset.Transform.Width is > 0 && preset.Transform.Height is > 0)
             {
-               scaledHeight = (int)Math.Max(1, Math.Round((double)targetWidth * preset.Transform.Height.Value / preset.Transform.Width.Value));
+               var computedHeight = Math.Round((double)targetWidth * preset.Transform.Height.Value / preset.Transform.Width.Value);
+               scaledHeight = (int)Math.Clamp(computedHeight, 1.0, _options.MaxOutputHeight);
             }
 
             var variantSpec = preset.Transform with
@@ -585,7 +588,7 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
       BlobKey key,
       CancellationToken ct = default)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
       var sourceStoreRes = _router.ResolveStore(key, storeName);
 
@@ -608,26 +611,38 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
    /// <inheritdoc />
    public void Dispose()
    {
-      if (_disposed)
+      if (Interlocked.Exchange(ref _disposed, 1) != 0)
       {
          return;
       }
 
-      _disposed = true;
-      _concurrencyGate.Dispose();
-      _singleFlightLocks.Dispose();
-      _urlSigner?.Dispose();
+      try
+      {
+         _concurrencyGate.Dispose();
+      }
+      finally
+      {
+         try
+         {
+            _singleFlightLocks.Dispose();
+         }
+         finally
+         {
+            _urlSigner?.Dispose();
+         }
+      }
    }
 
    private async ValueTask<Result<ImageTransformOutput, StorageError>> GenerateAndCacheAsync(
       IBlobStore sourceStore,
       IBlobStore cacheStore,
       BlobKey sourceKey,
+      string expectedSourceETag,
       BlobKey cacheKey,
       ImageTransformSpec spec,
       CancellationToken ct)
    {
-      var readResult = await sourceStore.OpenReadAsync(sourceKey, ct: ct).ConfigureAwait(false);
+      var readResult = await sourceStore.OpenReadAsync(sourceKey, new BlobReadOptions { IfMatchETag = expectedSourceETag }, ct).ConfigureAwait(false);
 
       if (readResult.Failed)
       {
@@ -635,9 +650,11 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
       }
 
       byte[] sourceBytes;
+      string actualSourceETag;
 
       await using (var handle = readResult.Success)
       {
+         actualSourceETag = handle.Metadata.ETag;
          using var ms = new MemoryStream((int)Math.Min(Math.Max(0, handle.Metadata.ContentLength), Math.Min(_options.MaxSourceBytes, 1024 * 1024)));
          using var chunkOwner = new MemoryOwner<byte>(65536, clearArray: false);
          long totalRead = 0;
@@ -674,12 +691,36 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
          return new(probe.Error with { StoreName = sourceStore.Name, Key = sourceKey.Value });
       }
 
+      if (probe.Success.Width <= 0 || probe.Success.Height <= 0)
+      {
+         return new(StorageError.UnsupportedMediaFormat(
+            "Image probe reported non-positive source dimensions.",
+            sourceStore.Name,
+            sourceKey.Value));
+      }
+
       var totalPixels = (long)probe.Success.Width * probe.Success.Height;
 
       if (totalPixels > _options.MaxSourcePixels)
       {
          return new(StorageError.DecompressionBomb(
             $"Image dimensions {probe.Success.Width.ToString(CultureInfo.InvariantCulture)}x{probe.Success.Height.ToString(CultureInfo.InvariantCulture)} exceed maximum pixel limit of {_options.MaxSourcePixels.ToString(CultureInfo.InvariantCulture)}.",
+            sourceStore.Name,
+            sourceKey.Value));
+      }
+
+      if (spec.Width is null && (long)probe.Success.Width * spec.Dpr > _options.MaxOutputWidth)
+      {
+         return new(StorageError.InvalidArgument(
+            $"Effective output width exceeds maximum of {_options.MaxOutputWidth.ToString(CultureInfo.InvariantCulture)}px.",
+            sourceStore.Name,
+            sourceKey.Value));
+      }
+
+      if (spec.Height is null && (long)probe.Success.Height * spec.Dpr > _options.MaxOutputHeight)
+      {
+         return new(StorageError.InvalidArgument(
+            $"Effective output height exceeds maximum of {_options.MaxOutputHeight.ToString(CultureInfo.InvariantCulture)}px.",
             sourceStore.Name,
             sourceKey.Value));
       }
@@ -697,6 +738,11 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
       }
 
       if (transformed.Failed)
+      {
+         return transformed;
+      }
+
+      if (!StorageHeaderSanitizer.ExactStrongETagEquals(actualSourceETag, expectedSourceETag))
       {
          return transformed;
       }
@@ -823,14 +869,20 @@ public sealed class ResponsiveMediaPipeline : IMediaPipeline, IDisposable
    }
 
    private static ImageTransformSpec NormalizeSpec(ImageTransformSpec spec)
-      => spec with
+   {
+      var focalX = Math.Clamp(spec.FocalX, 0.0, 1.0);
+      var focalY = Math.Clamp(spec.FocalY, 0.0, 1.0);
+      var blur = double.IsNaN(spec.BlurSigma) || double.IsInfinity(spec.BlurSigma) ? 0.0 : Math.Clamp(spec.BlurSigma, 0.0, 50.0);
+
+      return spec with
       {
          Quality = Math.Clamp(spec.Quality, 1, 100),
          Dpr = Math.Clamp(spec.Dpr, 1, 3),
-         FocalX = Math.Clamp(spec.FocalX, 0.0, 1.0),
-         FocalY = Math.Clamp(spec.FocalY, 0.0, 1.0),
-         BlurSigma = double.IsNaN(spec.BlurSigma) || double.IsInfinity(spec.BlurSigma) ? 0.0 : Math.Clamp(spec.BlurSigma, 0.0, 50.0)
+         FocalX = focalX == 0.0 ? 0.0 : focalX,
+         FocalY = focalY == 0.0 ? 0.0 : focalY,
+         BlurSigma = blur == 0.0 ? 0.0 : blur
       };
+   }
 
    private string BuildDerivativePrefix(string sourceStoreName, BlobKey sourceKey)
    {

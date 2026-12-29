@@ -19,10 +19,11 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
    private readonly TimeProvider _timeProvider;
    private readonly List<FileSystemWatcher> _watchers = [];
    private readonly SemaphoreSlim _refreshLock = new(1, 1);
+   private readonly CancellationTokenSource _disposeCts = new();
    private int _watcherRefreshScheduled;
    private int _watcherRefreshDirty;
    private volatile Snapshot _snapshot = Snapshot.Empty;
-   private volatile bool _disposed;
+   private int _disposed;
 
    /// <summary>Initializes a new <see cref="StaticAssetRegistry"/> and performs an initial synchronous index of local/embedded/memory sources.</summary>
    public StaticAssetRegistry(StaticAssetOptions options)
@@ -122,13 +123,13 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
    /// <inheritdoc />
    public async ValueTask RefreshAsync(CancellationToken ct = default)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
       await _refreshLock.WaitAsync(ct).ConfigureAwait(false);
 
       try
       {
-         ObjectDisposedException.ThrowIf(_disposed, this);
+         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
          var byLogical = new Dictionary<string, AssetEntry>(StringComparer.OrdinalIgnoreCase);
          var byFingerprinted = new Dictionary<string, AssetEntry>(StringComparer.OrdinalIgnoreCase);
@@ -197,12 +198,19 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
    /// <inheritdoc />
    public void Dispose()
    {
-      if (_disposed)
+      if (Interlocked.Exchange(ref _disposed, 1) != 0)
       {
          return;
       }
 
-      _disposed = true;
+      try
+      {
+         _disposeCts.Cancel();
+      }
+      catch
+      {
+         // ignored
+      }
 
       for (var i = 0; i < _watchers.Count; i++)
       {
@@ -222,6 +230,7 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
       }
 
       _refreshLock.Dispose();
+      _disposeCts.Dispose();
    }
 
    private async ValueTask IndexPhysicalDirectoryAsync(
@@ -243,7 +252,7 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
       var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
       var visitedDirs = new HashSet<string>(comparer) { realRoot };
       var pendingDirs = new Queue<string>();
-      pendingDirs.Enqueue(rawRoot);
+      pendingDirs.Enqueue(realRoot);
 
       while (pendingDirs.Count > 0)
       {
@@ -275,7 +284,7 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
          foreach (var filePath in Directory.EnumerateFiles(currentDir))
          {
             ct.ThrowIfCancellationRequested();
-            var relative = Path.GetRelativePath(rawRoot, filePath).Replace('\\', '/');
+            var relative = Path.GetRelativePath(realRoot, filePath).Replace('\\', '/');
 
             if (!_options.IncludeDotFiles && HasDotSegment(relative))
             {
@@ -287,7 +296,16 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
                continue;
             }
 
-            var bytes = await TryReadBoundedFileAsync(realFilePath, _options.MaxCachedAssetBytes, ct).ConfigureAwait(false);
+            byte[]? bytes;
+
+            try
+            {
+               bytes = await TryReadBoundedFileAsync(realFilePath, _options.MaxCachedAssetBytes, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+               continue;
+            }
 
             if (bytes is null)
             {
@@ -341,13 +359,23 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
             return false;
          }
 
-         if (!includeDotFiles && insideRoot && !string.Equals(targetFull, realRoot, comparison))
+         if (!includeDotFiles)
          {
-            var relTarget = Path.GetRelativePath(realRoot, targetFull).Replace('\\', '/');
+            var targetName = Path.GetFileName(targetFull);
 
-            if (HasDotSegment(relTarget))
+            if (!string.IsNullOrEmpty(targetName) && targetName[0] == '.')
             {
                return false;
+            }
+
+            if (insideRoot && !string.Equals(targetFull, realRoot, comparison))
+            {
+               var relTarget = Path.GetRelativePath(realRoot, targetFull).Replace('\\', '/');
+
+               if (HasDotSegment(relTarget))
+               {
+                  return false;
+               }
             }
          }
 
@@ -383,13 +411,23 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
             return false;
          }
 
-         if (!includeDotFiles && insideRoot)
+         if (!includeDotFiles)
          {
-            var relTarget = Path.GetRelativePath(realRoot, targetFull).Replace('\\', '/');
+            var targetName = Path.GetFileName(targetFull);
 
-            if (HasDotSegment(relTarget))
+            if (!string.IsNullOrEmpty(targetName) && targetName[0] == '.')
             {
                return false;
+            }
+
+            if (insideRoot)
+            {
+               var relTarget = Path.GetRelativePath(realRoot, targetFull).Replace('\\', '/');
+
+               if (HasDotSegment(relTarget))
+               {
+                  return false;
+               }
             }
          }
 
@@ -424,7 +462,8 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
    private static async ValueTask<byte[]?> TryReadBoundedStreamAsync(Stream stream, int maxBytes, int initialCapacity, CancellationToken ct)
    {
       using var ms = new MemoryStream(Math.Clamp(initialCapacity, 0, Math.Min(maxBytes, 65536)));
-      using var buffer = new MemoryOwner<byte>(Math.Min(65536, Math.Max(4096, maxBytes + 1)), clearArray: false);
+      var bufferLen = maxBytes >= 65535 ? 65536 : Math.Max(4096, maxBytes + 1);
+      using var buffer = new MemoryOwner<byte>(bufferLen, clearArray: false);
       long total = 0;
 
       while (true)
@@ -708,7 +747,7 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
 
          FileSystemEventHandler onChanged = (_, _) =>
          {
-            if (_disposed)
+            if (Volatile.Read(ref _disposed) != 0)
             {
                return;
             }
@@ -720,53 +759,7 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
                return;
             }
 
-            _ = Task.Run(async () =>
-            {
-               try
-               {
-                  while (!_disposed && Interlocked.Exchange(ref _watcherRefreshDirty, 0) != 0)
-                  {
-                     await Task.Delay(TimeSpan.FromMilliseconds(75), _timeProvider, CancellationToken.None).ConfigureAwait(false);
-
-                     if (!_disposed)
-                     {
-                        await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
-                     }
-                  }
-               }
-               catch
-               {
-                  // ignored
-               }
-               finally
-               {
-                  Volatile.Write(ref _watcherRefreshScheduled, 0);
-
-                  if (!_disposed && Volatile.Read(ref _watcherRefreshDirty) != 0
-                     && Interlocked.Exchange(ref _watcherRefreshScheduled, 1) == 0)
-                  {
-                     _ = Task.Run(async () =>
-                     {
-                        try
-                        {
-                           if (!_disposed)
-                           {
-                              Volatile.Write(ref _watcherRefreshDirty, 0);
-                              await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
-                           }
-                        }
-                        catch
-                        {
-                           // ignored
-                        }
-                        finally
-                        {
-                           Volatile.Write(ref _watcherRefreshScheduled, 0);
-                        }
-                     });
-                  }
-               }
-            });
+            _ = Task.Run(RunWatcherRefreshLoopAsync);
          };
 
          watcher.Changed += onChanged;
@@ -775,6 +768,37 @@ public sealed class StaticAssetRegistry : IStaticAssetRegistry, IDisposable
          watcher.Renamed += (_, _) => onChanged(this, new FileSystemEventArgs(WatcherChangeTypes.Changed, source.PhysicalDirectory, string.Empty));
          watcher.EnableRaisingEvents = true;
          _watchers.Add(watcher);
+      }
+   }
+
+   private async Task RunWatcherRefreshLoopAsync()
+   {
+      try
+      {
+         while (Volatile.Read(ref _disposed) == 0 && Interlocked.Exchange(ref _watcherRefreshDirty, 0) != 0)
+         {
+            await Task.Delay(TimeSpan.FromMilliseconds(75), _timeProvider, _disposeCts.Token).ConfigureAwait(false);
+
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+               await RefreshAsync(_disposeCts.Token).ConfigureAwait(false);
+            }
+         }
+      }
+      catch
+      {
+         // ignored
+      }
+      finally
+      {
+         Volatile.Write(ref _watcherRefreshScheduled, 0);
+
+         if (Volatile.Read(ref _disposed) == 0
+            && Volatile.Read(ref _watcherRefreshDirty) != 0
+            && Interlocked.Exchange(ref _watcherRefreshScheduled, 1) == 0)
+         {
+            _ = Task.Run(RunWatcherRefreshLoopAsync);
+         }
       }
    }
 

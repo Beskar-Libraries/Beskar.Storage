@@ -36,9 +36,9 @@ public sealed class MirroredBlobStore : IBlobStore
       }
 
       _primary = primary;
-      _secondaries = secondaries;
+      _secondaries = [.. secondaries];
       _options = options;
-      Name = StoreName.Parse(options.Name).Value;
+      Name = StoreName.Parse(options.Name, CultureInfo.InvariantCulture).Value;
    }
 
    /// <inheritdoc />
@@ -48,7 +48,9 @@ public sealed class MirroredBlobStore : IBlobStore
    public string ProviderKind => "mirrored";
 
    /// <inheritdoc />
-   public StorageCapability Capabilities => _primary.Capabilities | StorageCapability.Replication;
+   public StorageCapability Capabilities =>
+      (_primary.Capabilities & ~(StorageCapability.MultipartUpload | StorageCapability.ExpirationSweep))
+      | StorageCapability.Replication;
 
    /// <inheritdoc />
    public async ValueTask<Result<BlobMetadata, StorageError>> PutAsync(
@@ -147,6 +149,11 @@ public sealed class MirroredBlobStore : IBlobStore
          {
             return new(NormalizeReadStoreName(fallback.Success));
          }
+
+         if (fallback.Error.Code is StorageErrorCode.PreconditionFailed or StorageErrorCode.InvalidRange)
+         {
+            return fallback;
+         }
       }
 
       return primaryResult;
@@ -183,7 +190,7 @@ public sealed class MirroredBlobStore : IBlobStore
    {
       var primaryResult = await _primary.ExistsAsync(key, ct).ConfigureAwait(false);
 
-      if (primaryResult.IsSuccess || !_options.FailoverOnRead)
+      if (primaryResult.IsSuccess || !_options.FailoverOnRead || !ShouldFailoverRead(primaryResult.Error.Code))
       {
          return primaryResult;
       }
@@ -287,13 +294,38 @@ public sealed class MirroredBlobStore : IBlobStore
    /// <inheritdoc />
    public async ValueTask<BlobStoreHealth> CheckHealthAsync(CancellationToken ct = default)
    {
-      var primaryHealth = await _primary.CheckHealthAsync(ct).ConfigureAwait(false);
+      BlobStoreHealth primaryHealth;
+
+      try
+      {
+         primaryHealth = await _primary.CheckHealthAsync(ct).ConfigureAwait(false);
+      }
+      catch (OperationCanceledException) when (ct.IsCancellationRequested)
+      {
+         throw;
+      }
+      catch
+      {
+         primaryHealth = new BlobStoreHealth(Name, ProviderKind, IsHealthy: false, Capabilities, TimeSpan.Zero, "Primary replica health probe failed.");
+      }
+
       var allSecondariesHealthy = true;
 
       for (var i = 0; i < _secondaries.Count; i++)
       {
-         var secHealth = await _secondaries[i].CheckHealthAsync(ct).ConfigureAwait(false);
-         allSecondariesHealthy &= secHealth.IsHealthy;
+         try
+         {
+            var secHealth = await _secondaries[i].CheckHealthAsync(ct).ConfigureAwait(false);
+            allSecondariesHealthy &= secHealth.IsHealthy;
+         }
+         catch (OperationCanceledException) when (ct.IsCancellationRequested)
+         {
+            throw;
+         }
+         catch
+         {
+            allSecondariesHealthy = false;
+         }
       }
 
       return primaryHealth with

@@ -36,33 +36,15 @@ builder.Services.Configure<FormOptions>(form =>
 });
 
 var shutdownDisposables = new List<IDisposable>();
+var disposablesReleased = 0;
 
-builder.Services.AddBeskarAudit().AddLiveStream();
-builder.Services.AddBeskarStorage(storage => StorageServerConfigurator.ConfigureStorage(
-   storage,
-   storageConfig,
-   webHostOptions,
-   dataDir,
-   isDevelopment,
-   shutdownDisposables));
-
-var corsOrigins = StorageServerConfigurator.GetCorsAllowedOrigins(storageConfig);
-
-if (corsOrigins.Length > 0)
+void ReleaseShutdownDisposables()
 {
-   builder.Services.AddCors(cors => cors.AddPolicy("BeskarStorageCors", policy =>
-      policy
-         .WithOrigins(corsOrigins)
-         .AllowAnyMethod()
-         .AllowAnyHeader()
-         .WithExposedHeaders("ETag", "Content-Range", "Accept-Ranges", "X-Beskar-Sha256", "X-Beskar-Dimensions")));
-   webHostOptions.ConfigureEndpoints = group => group.RequireCors("BeskarStorageCors");
-}
+   if (Interlocked.Exchange(ref disposablesReleased, 1) != 0)
+   {
+      return;
+   }
 
-var app = builder.Build();
-
-app.Lifetime.ApplicationStopping.Register(() =>
-{
    for (var i = shutdownDisposables.Count - 1; i >= 0; i--)
    {
       try
@@ -74,30 +56,62 @@ app.Lifetime.ApplicationStopping.Register(() =>
          // ignored
       }
    }
-});
-
-if (corsOrigins.Length > 0)
-{
-   app.UseCors();
 }
 
-app.MapBeskarStorage(webHostOptions);
-
-var router = app.Services.GetRequiredService<IBlobStoreRouter>();
-var logger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Beskar.Storage.Server");
-
-if (isDevelopment && StorageServerConfigurator.UsesDefaultDevSecrets(storageConfig, webHostOptions))
+try
 {
-   StorageServerConfigurator.LogDefaultDevSecretsWarning(logger);
+   builder.Services.AddBeskarAudit().AddLiveStream();
+   builder.Services.AddBeskarStorage(storage => StorageServerConfigurator.ConfigureStorage(
+      storage,
+      storageConfig,
+      webHostOptions,
+      dataDir,
+      isDevelopment,
+      shutdownDisposables));
+
+   var corsOrigins = StorageServerConfigurator.GetCorsAllowedOrigins(storageConfig);
+
+   if (corsOrigins.Length > 0)
+   {
+      builder.Services.AddCors(cors => cors.AddPolicy("BeskarStorageCors", policy =>
+         policy
+            .WithOrigins(corsOrigins)
+            .AllowAnyMethod()
+            .AllowAnyHeader()
+            .WithExposedHeaders("ETag", "Content-Range", "Accept-Ranges", "X-Beskar-Sha256", "X-Beskar-Dimensions")));
+      webHostOptions.ConfigureEndpoints = group => group.RequireCors("BeskarStorageCors");
+   }
+
+   var app = builder.Build();
+   app.Lifetime.ApplicationStopped.Register(ReleaseShutdownDisposables);
+
+   if (corsOrigins.Length > 0)
+   {
+      app.UseCors();
+   }
+
+   app.MapBeskarStorage(webHostOptions);
+
+   var router = app.Services.GetRequiredService<IBlobStoreRouter>();
+   var logger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Beskar.Storage.Server");
+
+   if (isDevelopment && StorageServerConfigurator.UsesDefaultDevSecrets(storageConfig, webHostOptions))
+   {
+      StorageServerConfigurator.LogDefaultDevSecretsWarning(logger);
+   }
+
+   StorageServerConfigurator.LogServerStarted(
+      logger,
+      string.IsNullOrEmpty(webHostOptions.BasePath) ? "/" : webHostOptions.BasePath,
+      router.Stores.Count,
+      webHostOptions.EnableApi,
+      webHostOptions.EnableMedia,
+      webHostOptions.EnableStaticAssets,
+      webHostOptions.EnableS3Gateway);
+
+   app.Run();
 }
-
-StorageServerConfigurator.LogServerStarted(
-   logger,
-   string.IsNullOrEmpty(webHostOptions.BasePath) ? "/" : webHostOptions.BasePath,
-   router.Stores.Count,
-   webHostOptions.EnableApi,
-   webHostOptions.EnableMedia,
-   webHostOptions.EnableStaticAssets,
-   webHostOptions.EnableS3Gateway);
-
-app.Run();
+finally
+{
+   ReleaseShutdownDisposables();
+}

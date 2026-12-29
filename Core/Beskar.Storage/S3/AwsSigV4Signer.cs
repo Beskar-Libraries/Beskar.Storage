@@ -260,12 +260,12 @@ public sealed class AwsSigV4Signer : IDisposable
 
       if (queryParameters.TryGetValue("X-Amz-Signature", out var querySignature))
       {
-         if (!VerifyPresignedQuery(httpMethod, rawAbsolutePath, queryParameters, requestHeaders, querySignature, utcNow, skew, pathAlreadyDecoded, out var qAmzDate, out var qDateStamp))
+         if (!VerifyPresignedQuery(httpMethod, rawAbsolutePath, queryParameters, requestHeaders, querySignature, utcNow, skew, pathAlreadyDecoded, out var qAmzDate, out var qDateStamp, out var qSignedHeaders))
          {
             return false;
          }
 
-         verified = new AwsSigV4VerifiedRequest(IsPresignedQuery: true, qAmzDate, qDateStamp, querySignature);
+         verified = new AwsSigV4VerifiedRequest(IsPresignedQuery: true, qAmzDate, qDateStamp, querySignature, qSignedHeaders);
          return true;
       }
 
@@ -399,7 +399,7 @@ public sealed class AwsSigV4Signer : IDisposable
          amzDate,
          credParts[1],
          out var expectedSig,
-         out _,
+         out var verifiedSignedHeaders,
          pathAlreadyDecoded))
       {
          return false;
@@ -410,7 +410,7 @@ public sealed class AwsSigV4Signer : IDisposable
          return false;
       }
 
-      verified = new AwsSigV4VerifiedRequest(IsPresignedQuery: false, amzDate, credParts[1], expectedSig);
+      verified = new AwsSigV4VerifiedRequest(IsPresignedQuery: false, amzDate, credParts[1], expectedSig, verifiedSignedHeaders);
       return true;
    }
 
@@ -657,10 +657,12 @@ public sealed class AwsSigV4Signer : IDisposable
       TimeSpan skew,
       bool pathAlreadyDecoded,
       out string verifiedAmzDate,
-      out string verifiedDateStamp)
+      out string verifiedDateStamp,
+      out string verifiedSignedHeaders)
    {
       verifiedAmzDate = string.Empty;
       verifiedDateStamp = string.Empty;
+      verifiedSignedHeaders = string.Empty;
 
       if (!queryParameters.TryGetValue("X-Amz-Algorithm", out var alg)
          || !string.Equals(alg, "AWS4-HMAC-SHA256", StringComparison.Ordinal)
@@ -691,7 +693,8 @@ public sealed class AwsSigV4Signer : IDisposable
          return false;
       }
 
-      if (utcNow < signedAt - skew || utcNow > signedAt.AddSeconds(expiresSec))
+      if ((signedAt > utcNow && signedAt - utcNow > skew)
+         || (utcNow > signedAt && utcNow - signedAt > TimeSpan.FromSeconds(expiresSec)))
       {
          return false;
       }
@@ -766,7 +769,7 @@ public sealed class AwsSigV4Signer : IDisposable
          amzDate,
          credParts[1],
          out var expectedSig,
-         out _,
+         out var querySignedHeadersList,
          pathAlreadyDecoded))
       {
          return false;
@@ -779,6 +782,7 @@ public sealed class AwsSigV4Signer : IDisposable
 
       verifiedAmzDate = amzDate;
       verifiedDateStamp = credParts[1];
+      verifiedSignedHeaders = querySignedHeadersList;
       return true;
    }
 
@@ -860,12 +864,7 @@ public sealed class AwsSigV4Signer : IDisposable
          WriteAscii(ref canonicalWriter, httpMethod);
          WriteByte(ref canonicalWriter, (byte)'\n');
 
-         var unescapedPath = string.IsNullOrEmpty(rawAbsolutePath)
-            ? "/"
-            : pathAlreadyDecoded
-               ? rawAbsolutePath
-               : Uri.UnescapeDataString(rawAbsolutePath);
-         WriteRfc3986Encoded(ref canonicalWriter, unescapedPath, encodeSlash: false);
+         WriteCanonicalUri(ref canonicalWriter, rawAbsolutePath, pathAlreadyDecoded);
          WriteByte(ref canonicalWriter, (byte)'\n');
 
          WriteAscii(ref canonicalWriter, canonicalQueryString);
@@ -921,6 +920,44 @@ public sealed class AwsSigV4Signer : IDisposable
       {
          stsWriter.Dispose();
          CryptographicOperations.ZeroMemory(kSigning);
+      }
+   }
+
+   private static void WriteCanonicalUri(ref BufferWriter<byte> writer, string rawAbsolutePath, bool pathAlreadyDecoded)
+   {
+      if (string.IsNullOrEmpty(rawAbsolutePath))
+      {
+         WriteByte(ref writer, (byte)'/');
+         return;
+      }
+
+      if (pathAlreadyDecoded)
+      {
+         WriteRfc3986Encoded(ref writer, rawAbsolutePath, encodeSlash: false);
+         return;
+      }
+
+      var pos = 0;
+
+      while (pos <= rawAbsolutePath.Length)
+      {
+         var slash = rawAbsolutePath.IndexOf('/', pos);
+         var segEnd = slash >= 0 ? slash : rawAbsolutePath.Length;
+         var segment = rawAbsolutePath[pos..segEnd];
+
+         if (segment.Length > 0)
+         {
+            var decodedSegment = Uri.UnescapeDataString(segment);
+            WriteRfc3986Encoded(ref writer, decodedSegment, encodeSlash: true);
+         }
+
+         if (slash < 0)
+         {
+            break;
+         }
+
+         WriteByte(ref writer, (byte)'/');
+         pos = slash + 1;
       }
    }
 

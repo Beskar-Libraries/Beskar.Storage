@@ -34,7 +34,7 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
    public InMemoryBlobStore(InMemoryBlobStoreOptions? options = null)
    {
       _options = options ?? new InMemoryBlobStoreOptions();
-      Name = StoreName.Parse(_options.Name).Value;
+      Name = StoreName.Parse(_options.Name, CultureInfo.InvariantCulture).Value;
       _mimeInspector = _options.MimeInspector ?? new MagicMimeInspector();
       _timeProvider = _options.TimeProvider ?? TimeProvider.System;
    }
@@ -433,7 +433,8 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
 
       lock (_sync)
       {
-         var source = GetNonExpiredUnderLock(sourceKey.Value);
+         var now = _timeProvider.GetUtcNow();
+         var source = GetNonExpiredUnderLock(sourceKey.Value, now);
 
          if (source is null)
          {
@@ -441,7 +442,7 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
                StorageError.NotFound($"Source blob '{sourceKey.Value}' was not found.", Name, sourceKey.Value)));
          }
 
-         var existingDest = GetNonExpiredUnderLock(destinationKey.Value);
+         var existingDest = GetNonExpiredUnderLock(destinationKey.Value, now);
 
          if (!overwrite && existingDest is not null)
          {
@@ -451,19 +452,23 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
 
          var deltaBytes = source.Data.Length - (existingDest?.Data.Length ?? 0);
          var countDelta = existingDest is null ? 1 : 0;
+         var stagedBytes = ComputeStagedMultipartBytesUnderLock(excludingUploadId: null);
 
-         if (_totalBytes + deltaBytes > _options.MaxTotalBytes || _entries.Count + countDelta > _options.MaxBlobCount)
+         if (_totalBytes + stagedBytes + deltaBytes > _options.MaxTotalBytes || _entries.Count + countDelta > _options.MaxBlobCount)
          {
-            PurgeExpiredUnderLock();
+            PurgeExpiredUnderLock(now);
+            existingDest = GetNonExpiredUnderLock(destinationKey.Value, now);
+            deltaBytes = source.Data.Length - (existingDest?.Data.Length ?? 0);
+            countDelta = existingDest is null ? 1 : 0;
+            stagedBytes = ComputeStagedMultipartBytesUnderLock(excludingUploadId: null);
 
-            if (_totalBytes + deltaBytes > _options.MaxTotalBytes || _entries.Count + countDelta > _options.MaxBlobCount)
+            if (_totalBytes + stagedBytes + deltaBytes > _options.MaxTotalBytes || _entries.Count + countDelta > _options.MaxBlobCount)
             {
                return ValueTask.FromResult(new Result<BlobMetadata, StorageError>(
                   StorageError.QuotaExceeded("In-memory store quota exceeded.", Name, destinationKey.Value)));
             }
          }
 
-         var now = _timeProvider.GetUtcNow();
          var copiedData = source.Data.ToArray();
          var copiedMeta = source.Metadata with
          {
@@ -560,8 +565,21 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
          now,
          now.AddHours(24));
 
+      var maxSessions = Math.Max(1024, _options.MaxBlobCount);
+
       lock (_sync)
       {
+         if (_uploads.Count >= maxSessions)
+         {
+            PurgeExpiredUnderLock(now);
+
+            if (_uploads.Count >= maxSessions)
+            {
+               return ValueTask.FromResult(new Result<MultipartUploadSession, StorageError>(
+                  StorageError.QuotaExceeded("Maximum concurrent in-memory multipart upload sessions reached.", Name, key.Value)));
+            }
+         }
+
          _uploads[uploadId] = new MultipartSessionState(session, opts);
       }
 
@@ -796,7 +814,7 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
             offset += partBuffers[i].Length;
          }
 
-         var putResult = PutBufferCore(key, assembled, state.Options);
+         var putResult = PutBufferCore(key, assembled, state.Options, excludingUploadId: uploadId);
 
          lock (_sync)
          {
@@ -843,6 +861,12 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
                   StorageError.NotFound($"Multipart upload '{uploadId}' was not found.", Name, key.Value)));
             }
 
+            if (state.IsCompleting)
+            {
+               return ValueTask.FromResult(new VoidResult<StorageError>(
+                  StorageError.Conflict($"Multipart upload '{uploadId}' is currently completing.", Name, key.Value)));
+            }
+
             _uploads.Remove(uploadId);
          }
       }
@@ -866,7 +890,7 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
       return ValueTask.FromResult(SweepExpired());
    }
 
-   private Result<BlobMetadata, StorageError> PutBufferCore(BlobKey key, ReadOnlySpan<byte> payload, BlobPutOptions opts)
+   private Result<BlobMetadata, StorageError> PutBufferCore(BlobKey key, ReadOnlySpan<byte> payload, BlobPutOptions opts, string? excludingUploadId = null)
    {
       if (opts.MaxBytes is <= 0)
       {
@@ -898,7 +922,7 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
 
       if (opts.VerifyMagicBytes)
       {
-         var mimeResult = _mimeInspector.Verify(headerSlice, key, opts.ContentType);
+         var mimeResult = MagicMimeInspector.VerifyForOptions(_mimeInspector, headerSlice, key, opts);
 
          if (mimeResult.Failed)
          {
@@ -930,12 +954,12 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
          return new(StorageError.ChecksumMismatch("Computed SHA-256 digest does not match ExpectedSha256Hex.", Name, key.Value));
       }
 
-      var now = _timeProvider.GetUtcNow();
       var copy = payload.ToArray();
 
       lock (_sync)
       {
-         var existing = GetNonExpiredUnderLock(key.Value);
+         var now = _timeProvider.GetUtcNow();
+         var existing = GetNonExpiredUnderLock(key.Value, now);
 
          if (opts.WriteMode == BlobWriteMode.CreateOnly && existing is not null)
          {
@@ -952,12 +976,17 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
 
          var deltaBytes = copy.Length - (existing?.Data.Length ?? 0);
          var countDelta = existing is null ? 1 : 0;
+         var stagedBytes = ComputeStagedMultipartBytesUnderLock(excludingUploadId);
 
-         if (_totalBytes + deltaBytes > _options.MaxTotalBytes || _entries.Count + countDelta > _options.MaxBlobCount)
+         if (_totalBytes + stagedBytes + deltaBytes > _options.MaxTotalBytes || _entries.Count + countDelta > _options.MaxBlobCount)
          {
-            PurgeExpiredUnderLock();
+            PurgeExpiredUnderLock(now);
+            existing = GetNonExpiredUnderLock(key.Value, now);
+            deltaBytes = copy.Length - (existing?.Data.Length ?? 0);
+            countDelta = existing is null ? 1 : 0;
+            stagedBytes = ComputeStagedMultipartBytesUnderLock(excludingUploadId);
 
-            if (_totalBytes + deltaBytes > _options.MaxTotalBytes || _entries.Count + countDelta > _options.MaxBlobCount)
+            if (_totalBytes + stagedBytes + deltaBytes > _options.MaxTotalBytes || _entries.Count + countDelta > _options.MaxBlobCount)
             {
                return new(StorageError.QuotaExceeded("In-memory store capacity quota exceeded.", Name, key.Value));
             }
@@ -988,14 +1017,16 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
       }
    }
 
-   private StoredEntry? GetNonExpiredUnderLock(string key)
+   private StoredEntry? GetNonExpiredUnderLock(string key, DateTimeOffset? nowOverride = null)
    {
       if (!_entries.TryGetValue(key, out var entry))
       {
          return null;
       }
 
-      if (entry.Metadata.ExpiresAtUtc is not null && entry.Metadata.ExpiresAtUtc.Value <= _timeProvider.GetUtcNow())
+      var now = nowOverride ?? _timeProvider.GetUtcNow();
+
+      if (entry.Metadata.ExpiresAtUtc is not null && entry.Metadata.ExpiresAtUtc.Value <= now)
       {
          _entries.Remove(key);
          _totalBytes -= entry.Data.Length;
@@ -1005,9 +1036,9 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
       return entry;
    }
 
-   private int PurgeExpiredUnderLock()
+   private int PurgeExpiredUnderLock(DateTimeOffset? nowOverride = null)
    {
-      var now = _timeProvider.GetUtcNow();
+      var now = nowOverride ?? _timeProvider.GetUtcNow();
       List<string>? expired = null;
 
       foreach (var pair in _entries)
@@ -1025,7 +1056,7 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
       {
          foreach (var pair in _uploads)
          {
-            if (pair.Value.Session.ExpiresAtUtc is not null && pair.Value.Session.ExpiresAtUtc.Value <= now)
+            if (!pair.Value.IsCompleting && pair.Value.Session.ExpiresAtUtc is not null && pair.Value.Session.ExpiresAtUtc.Value <= now)
             {
                expiredUploads.Add(pair.Key);
             }
@@ -1063,13 +1094,18 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
       return new Dictionary<string, string>(source, StringComparer.Ordinal);
    }
 
-   private long ComputeStagedMultipartBytesUnderLock()
+   private long ComputeStagedMultipartBytesUnderLock(string? excludingUploadId = null)
    {
       long staged = 0;
 
-      foreach (var session in _uploads.Values)
+      foreach (var pair in _uploads)
       {
-         foreach (var part in session.Parts.Values)
+         if (excludingUploadId is not null && string.Equals(pair.Key, excludingUploadId, StringComparison.Ordinal))
+         {
+            continue;
+         }
+
+         foreach (var part in pair.Value.Parts.Values)
          {
             staged += part.Data.Length;
          }

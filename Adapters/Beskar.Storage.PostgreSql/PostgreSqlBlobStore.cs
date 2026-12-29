@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Data;
 using System.Globalization;
@@ -38,6 +39,7 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
    private readonly string _multipartPartsTable;
    private readonly int _chunkSize;
    private readonly SemaphoreSlim _initLock = new(1, 1);
+   private readonly ConcurrentDictionary<string, byte> _completingUploads = new(StringComparer.Ordinal);
    private volatile bool _schemaInitialized;
    private bool _disposed;
 
@@ -146,7 +148,7 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
 
       if (opts.VerifyMagicBytes)
       {
-         var mimeRes = _mimeInspector.Verify(peekable.PeekedSpan, key, opts.ContentType);
+         var mimeRes = MagicMimeInspector.VerifyForOptions(_mimeInspector, peekable.PeekedSpan, key, opts);
 
          if (mimeRes.Failed)
          {
@@ -554,7 +556,7 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
       {
          await EnsureSchemaAsync(ct).ConfigureAwait(false);
          await using var conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
-         var entry = await ReadEntryAsync(conn, null, key.Value, _timeProvider.GetUtcNow(), forUpdate: false, ct).ConfigureAwait(false);
+         var entry = await ReadEntryAsync(conn, null, key.Value, _timeProvider.GetUtcNow().ToUniversalTime(), forUpdate: false, ct).ConfigureAwait(false);
 
          return entry is null
             ? new(StorageError.NotFound($"Blob '{key.Value}' was not found.", Name, key.Value))
@@ -589,7 +591,7 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
          await using var conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
          await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
-         var existing = await ReadEntryAsync(conn, tx, key.Value, _timeProvider.GetUtcNow(), forUpdate: true, ct).ConfigureAwait(false);
+         var existing = await ReadEntryAsync(conn, tx, key.Value, _timeProvider.GetUtcNow().ToUniversalTime(), forUpdate: true, ct).ConfigureAwait(false);
 
          if (existing is null)
          {
@@ -631,17 +633,20 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
       {
          await EnsureSchemaAsync(ct).ConfigureAwait(false);
          await using var conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+         var now = _timeProvider.GetUtcNow().ToUniversalTime();
 
          await using var cmd = normalized.Length == 0
-            ? new NpgsqlCommand($"DELETE FROM {_entriesTable};", conn)
-            : new NpgsqlCommand($"DELETE FROM {_entriesTable} WHERE blob_key COLLATE \"C\" LIKE @pat ESCAPE '\\';", conn);
+            ? new NpgsqlCommand($"WITH deleted AS (DELETE FROM {_entriesTable} RETURNING expires_utc) SELECT COUNT(*) FROM deleted WHERE expires_utc IS NULL OR expires_utc > @now;", conn)
+            : new NpgsqlCommand($"WITH deleted AS (DELETE FROM {_entriesTable} WHERE blob_key COLLATE \"C\" LIKE @pat ESCAPE '\\' RETURNING expires_utc) SELECT COUNT(*) FROM deleted WHERE expires_utc IS NULL OR expires_utc > @now;", conn);
+
+         cmd.Parameters.AddWithValue("@now", now);
 
          if (normalized.Length > 0)
          {
             cmd.Parameters.AddWithValue("@pat", EscapeLikePattern(normalized) + "%");
          }
 
-         var count = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+         var count = Convert.ToInt32(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false), CultureInfo.InvariantCulture);
          return new(count);
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
@@ -689,7 +694,7 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
             """,
             conn);
 
-         cmd.Parameters.AddWithValue("@now", _timeProvider.GetUtcNow());
+         cmd.Parameters.AddWithValue("@now", _timeProvider.GetUtcNow().ToUniversalTime());
 
          if (prefix.Length > 0)
          {
@@ -723,7 +728,7 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
                {
                   var folderPrefix = string.Concat(prefix, remainder[..(delimIdx + delimiter.Length)]);
 
-                  if (cursor is not null && string.CompareOrdinal(folderPrefix, cursor) <= 0)
+                  if (cursor is not null && CompareUtf8Ordinal(folderPrefix, cursor) <= 0)
                   {
                      continue;
                   }
@@ -744,7 +749,7 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
                }
             }
 
-            if (cursor is not null && string.CompareOrdinal(keyText, cursor) <= 0)
+            if (cursor is not null && CompareUtf8Ordinal(keyText, cursor) <= 0)
             {
                continue;
             }
@@ -788,15 +793,30 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
          await using var tx = await conn.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct).ConfigureAwait(false);
 
          var now = _timeProvider.GetUtcNow().ToUniversalTime();
-         var src = await ReadEntryAsync(conn, tx, sourceKey.Value, now, forUpdate: false, ct, forShare: sourceKey != destinationKey).ConfigureAwait(false);
+         (BlobMetadata Meta, int ChunkSize)? src;
+         (BlobMetadata Meta, int ChunkSize)? existingDst;
+
+         if (sourceKey == destinationKey)
+         {
+            src = await ReadEntryAsync(conn, tx, sourceKey.Value, now, forUpdate: true, ct).ConfigureAwait(false);
+            existingDst = src;
+         }
+         else if (CompareUtf8Ordinal(sourceKey.Value, destinationKey.Value) < 0)
+         {
+            src = await ReadEntryAsync(conn, tx, sourceKey.Value, now, forUpdate: false, ct, forShare: true).ConfigureAwait(false);
+            existingDst = src is null ? null : await ReadEntryAsync(conn, tx, destinationKey.Value, now, forUpdate: true, ct).ConfigureAwait(false);
+         }
+         else
+         {
+            existingDst = await ReadEntryAsync(conn, tx, destinationKey.Value, now, forUpdate: true, ct).ConfigureAwait(false);
+            src = await ReadEntryAsync(conn, tx, sourceKey.Value, now, forUpdate: false, ct, forShare: true).ConfigureAwait(false);
+         }
 
          if (src is null)
          {
             await tx.RollbackAsync(ct).ConfigureAwait(false);
             return new(StorageError.NotFound($"Source blob '{sourceKey.Value}' was not found.", Name, sourceKey.Value));
          }
-
-         var existingDst = await ReadEntryAsync(conn, tx, destinationKey.Value, now, forUpdate: true, ct).ConfigureAwait(false);
 
          if (!overwrite && existingDst is not null)
          {
@@ -822,24 +842,46 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
             return new(src.Value.Meta with { LastModifiedUtc = now, VersionId = ver });
          }
 
-         if (overwrite)
-         {
-            await using var delDst = new NpgsqlCommand($"DELETE FROM {_entriesTable} WHERE blob_key = @dst;", conn, tx);
-            delDst.Parameters.AddWithValue("@dst", destinationKey.Value);
-            await delDst.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-         }
-         else
-         {
-            await using var delExpiredDst = new NpgsqlCommand(
-               $"DELETE FROM {_entriesTable} WHERE blob_key = @dst AND expires_utc IS NOT NULL AND expires_utc <= @now;",
-               conn,
-               tx);
-            delExpiredDst.Parameters.AddWithValue("@dst", destinationKey.Value);
-            delExpiredDst.Parameters.AddWithValue("@now", now);
-            await delExpiredDst.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-         }
+         var onConflictClause = overwrite
+            ? """
+              ON CONFLICT (blob_key) DO UPDATE SET
+                 content_length = EXCLUDED.content_length,
+                 chunk_size = EXCLUDED.chunk_size,
+                 content_type = EXCLUDED.content_type,
+                 etag = EXCLUDED.etag,
+                 sha256_hex = EXCLUDED.sha256_hex,
+                 created_utc = EXCLUDED.created_utc,
+                 modified_utc = EXCLUDED.modified_utc,
+                 expires_utc = EXCLUDED.expires_utc,
+                 cache_control = EXCLUDED.cache_control,
+                 content_disposition = EXCLUDED.content_disposition,
+                 content_encoding = EXCLUDED.content_encoding,
+                 tier = EXCLUDED.tier,
+                 version_id = EXCLUDED.version_id,
+                 custom_metadata = EXCLUDED.custom_metadata,
+                 tags = EXCLUDED.tags
+              """
+            : $"""
+              ON CONFLICT (blob_key) DO UPDATE SET
+                 content_length = EXCLUDED.content_length,
+                 chunk_size = EXCLUDED.chunk_size,
+                 content_type = EXCLUDED.content_type,
+                 etag = EXCLUDED.etag,
+                 sha256_hex = EXCLUDED.sha256_hex,
+                 created_utc = EXCLUDED.created_utc,
+                 modified_utc = EXCLUDED.modified_utc,
+                 expires_utc = EXCLUDED.expires_utc,
+                 cache_control = EXCLUDED.cache_control,
+                 content_disposition = EXCLUDED.content_disposition,
+                 content_encoding = EXCLUDED.content_encoding,
+                 tier = EXCLUDED.tier,
+                 version_id = EXCLUDED.version_id,
+                 custom_metadata = EXCLUDED.custom_metadata,
+                 tags = EXCLUDED.tags
+              WHERE {_entriesTable}.expires_utc IS NOT NULL AND {_entriesTable}.expires_utc <= @now
+              """;
 
-         int insertedEntries;
+         int upsertedEntries;
 
          await using (var copyEntryCmd = new NpgsqlCommand(
             $"""
@@ -851,7 +893,7 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
                    @now, @now, expires_utc, cache_control, content_disposition,
                    content_encoding, tier, @ver, custom_metadata, tags
             FROM {_entriesTable} WHERE blob_key = @src
-            ON CONFLICT (blob_key) DO NOTHING;
+            {onConflictClause};
             """,
             conn,
             tx))
@@ -860,13 +902,19 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
             copyEntryCmd.Parameters.AddWithValue("@dst", destinationKey.Value);
             copyEntryCmd.Parameters.AddWithValue("@now", now);
             copyEntryCmd.Parameters.AddWithValue("@ver", ver);
-            insertedEntries = await copyEntryCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            upsertedEntries = await copyEntryCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
          }
 
-         if (insertedEntries == 0)
+         if (upsertedEntries == 0)
          {
             await tx.RollbackAsync(ct).ConfigureAwait(false);
             return new(StorageError.AlreadyExists($"Destination blob '{destinationKey.Value}' already exists.", Name, destinationKey.Value));
+         }
+
+         await using (var clearDstChunksCmd = new NpgsqlCommand($"DELETE FROM {_chunksTable} WHERE blob_key = @dst;", conn, tx))
+         {
+            clearDstChunksCmd.Parameters.AddWithValue("@dst", destinationKey.Value);
+            await clearDstChunksCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
          }
 
          await using (var copyChunksCmd = new NpgsqlCommand(
@@ -919,7 +967,7 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
          await EnsureSchemaAsync(ct).ConfigureAwait(false);
          await using var conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
          await using var cmd = new NpgsqlCommand($"SELECT COUNT(*), COALESCE(SUM(content_length), 0) FROM {_entriesTable} WHERE expires_utc IS NULL OR expires_utc > @now;", conn);
-         cmd.Parameters.AddWithValue("@now", _timeProvider.GetUtcNow());
+         cmd.Parameters.AddWithValue("@now", _timeProvider.GetUtcNow().ToUniversalTime());
 
          await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
          long count = 0;
@@ -976,12 +1024,17 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
          return new(StorageError.InvalidArgument(tagError ?? "Invalid tags.", Name, key.Value));
       }
 
+      if (!PostgreSqlMetadataCodec.TryEncodeStringList(opts.AllowedMimeTypes, out var allowedMimeBytes, out var mimeListError))
+      {
+         return new(StorageError.InvalidArgument(mimeListError ?? "Invalid AllowedMimeTypes.", Name, key.Value));
+      }
+
       var uploadId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
       var now = _timeProvider.GetUtcNow().ToUniversalTime();
       var expires = now.AddHours(24);
       var blobExpiresUtc = opts.ExpiresAtUtc?.ToUniversalTime();
-      var contentType = opts.ContentType ?? MagicMimeInspector.GetMimeTypeForExtension(key.AsSpan());
-      var allowedMimeBytes = PostgreSqlMetadataCodec.EncodeStringList(opts.AllowedMimeTypes);
+      var storedContentType = opts.ContentType ?? string.Empty;
+      var sessionContentType = opts.ContentType ?? MagicMimeInspector.GetMimeTypeForExtension(key.AsSpan());
 
       try
       {
@@ -1000,7 +1053,7 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
 
          cmd.Parameters.AddWithValue("@id", uploadId);
          cmd.Parameters.AddWithValue("@key", key.Value);
-         cmd.Parameters.AddWithValue("@ct", contentType);
+         cmd.Parameters.AddWithValue("@ct", storedContentType);
          cmd.Parameters.AddWithValue("@cc", (object?)opts.CacheControl ?? DBNull.Value);
          cmd.Parameters.AddWithValue("@cd", (object?)opts.ContentDisposition ?? DBNull.Value);
          cmd.Parameters.AddWithValue("@ce", (short)opts.ContentEncoding);
@@ -1018,7 +1071,7 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
          cmd.Parameters.AddWithValue("@allowedMimes", allowedMimeBytes);
          await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
-         return new(new MultipartUploadSession(uploadId, Name, key, contentType, now, expires));
+         return new(new MultipartUploadSession(uploadId, Name, key, sessionContentType, now, expires));
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
@@ -1134,7 +1187,7 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
          await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
          await using (var check = new NpgsqlCommand(
-            $"SELECT COUNT(*) FROM {_multipartSessionsTable} WHERE upload_id = @id AND blob_key = @key AND expires_utc > @now;",
+            $"SELECT 1 FROM {_multipartSessionsTable} WHERE upload_id = @id AND blob_key = @key AND expires_utc > @now FOR SHARE;",
             conn,
             tx))
          {
@@ -1142,7 +1195,7 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
             check.Parameters.AddWithValue("@key", key.Value);
             check.Parameters.AddWithValue("@now", _timeProvider.GetUtcNow().ToUniversalTime());
 
-            if (Convert.ToInt64(await check.ExecuteScalarAsync(ct).ConfigureAwait(false), CultureInfo.InvariantCulture) == 0)
+            if (await check.ExecuteScalarAsync(ct).ConfigureAwait(false) is null)
             {
                await tx.RollbackAsync(ct).ConfigureAwait(false);
                return new(StorageError.NotFound($"Multipart upload '{uploadId}' was not found or has expired.", Name, key.Value));
@@ -1210,6 +1263,11 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
          }
       }
 
+      if (!_completingUploads.TryAdd(uploadId, 0))
+      {
+         return new(StorageError.Conflict($"Multipart upload '{uploadId}' is already completing.", Name, key.Value));
+      }
+
       string? contentType;
       string? cacheControl;
       string? contentDisposition;
@@ -1234,6 +1292,7 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
          {
             await EnsureSchemaAsync(ct).ConfigureAwait(false);
             await using var conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var readTx = await conn.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct).ConfigureAwait(false);
 
             await using (var sessCmd = new NpgsqlCommand(
                $"""
@@ -1242,9 +1301,11 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
                       verify_magic, expires_utc,
                       write_mode, if_match_etag, expected_sha256_hex, max_bytes, allowed_mime_types
                FROM {_multipartSessionsTable}
-               WHERE upload_id = @id AND blob_key = @key;
+               WHERE upload_id = @id AND blob_key = @key
+               FOR UPDATE;
                """,
-               conn))
+               conn,
+               readTx))
             {
                sessCmd.Parameters.AddWithValue("@id", uploadId);
                sessCmd.Parameters.AddWithValue("@key", key.Value);
@@ -1253,17 +1314,21 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
 
                if (!await sr.ReadAsync(ct).ConfigureAwait(false))
                {
+                  await sr.DisposeAsync().ConfigureAwait(false);
+                  await readTx.RollbackAsync(ct).ConfigureAwait(false);
                   return new(StorageError.NotFound($"Multipart upload '{uploadId}' was not found.", Name, key.Value));
                }
 
                if (sr.GetFieldValue<DateTimeOffset>(9) <= now)
                {
                   await sr.DisposeAsync().ConfigureAwait(false);
-                  await AbortMultipartUploadAsync(uploadId, key, ct).ConfigureAwait(false);
+                  await readTx.RollbackAsync(ct).ConfigureAwait(false);
+                  await DeleteMultipartSessionCoreAsync(uploadId, key, ct).ConfigureAwait(false);
                   return new(StorageError.NotFound($"Multipart upload '{uploadId}' has expired.", Name, key.Value));
                }
 
-               contentType = sr.GetString(0);
+               var rawContentType = sr.GetString(0);
+               contentType = string.IsNullOrEmpty(rawContentType) ? null : rawContentType;
                cacheControl = sr.IsDBNull(1) ? null : sr.GetString(1);
                contentDisposition = sr.IsDBNull(2) ? null : sr.GetString(2);
                contentEncoding = (ContentCompression)sr.GetInt16(3);
@@ -1276,7 +1341,13 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
                ifMatchETag = sr.IsDBNull(11) ? null : sr.GetString(11);
                expectedSha256Hex = sr.IsDBNull(12) ? null : sr.GetString(12);
                sessionMaxBytes = sr.IsDBNull(13) ? null : sr.GetInt64(13);
-               allowedMimeTypes = PostgreSqlMetadataCodec.DecodeStringList(sr.GetFieldValue<byte[]>(14));
+
+               if (!PostgreSqlMetadataCodec.TryDecodeStringList(sr.GetFieldValue<byte[]>(14), out allowedMimeTypes))
+               {
+                  await sr.DisposeAsync().ConfigureAwait(false);
+                  await readTx.RollbackAsync(ct).ConfigureAwait(false);
+                  return new(StorageError.BackendUnavailable("Stored multipart session MIME allowlist is corrupt.", Name, key.Value));
+               }
             }
 
             var effectiveMaxBytes = Math.Min(sessionMaxBytes ?? _options.MaxBlobBytes, _options.MaxBlobBytes);
@@ -1292,12 +1363,14 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
 
                if (!seenPartNumbers.Add(part.PartNumber))
                {
+                  await readTx.RollbackAsync(ct).ConfigureAwait(false);
                   return new(StorageError.InvalidArgument($"Duplicate multipart part number {part.PartNumber.ToString(CultureInfo.InvariantCulture)}.", Name, key.Value));
                }
 
                await using var partCmd = new NpgsqlCommand(
                   $"SELECT etag, data FROM {_multipartPartsTable} WHERE upload_id = @id AND part_number = @num;",
-                  conn);
+                  conn,
+                  readTx);
 
                partCmd.Parameters.AddWithValue("@id", uploadId);
                partCmd.Parameters.AddWithValue("@num", part.PartNumber);
@@ -1379,13 +1452,14 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
 
          if (putRes.HasValue)
          {
-            await AbortMultipartUploadAsync(uploadId, key, CancellationToken.None).ConfigureAwait(false);
+            await DeleteMultipartSessionCoreAsync(uploadId, key, CancellationToken.None).ConfigureAwait(false);
          }
 
          return putRes;
       }
       finally
       {
+         _completingUploads.TryRemove(uploadId, out _);
          memAssembled?.Dispose();
 
          if (spillAssembled is not null)
@@ -1410,6 +1484,16 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
          return new(StorageError.InvalidKey("Blob key must not be empty."));
       }
 
+      if (_completingUploads.ContainsKey(uploadId))
+      {
+         return new(StorageError.Conflict($"Multipart upload '{uploadId}' is currently completing.", Name, key.Value));
+      }
+
+      return await DeleteMultipartSessionCoreAsync(uploadId, key, ct).ConfigureAwait(false);
+   }
+
+   private async ValueTask<VoidResult<StorageError>> DeleteMultipartSessionCoreAsync(string uploadId, BlobKey key, CancellationToken ct)
+   {
       try
       {
          await EnsureSchemaAsync(ct).ConfigureAwait(false);
@@ -1435,7 +1519,7 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
       ObjectDisposedException.ThrowIf(_disposed, this);
       await EnsureSchemaAsync(ct).ConfigureAwait(false);
 
-      var now = _timeProvider.GetUtcNow();
+      var now = _timeProvider.GetUtcNow().ToUniversalTime();
       await using var conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
       await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
@@ -1673,6 +1757,30 @@ public sealed class PostgreSqlBlobStore : IMultipartBlobStore, ISweepableBlobSto
       return Convert.FromHexString(trimmed, expectedDigest, out _, out var written) == OperationStatus.Done
          && written == SHA256.HashSizeInBytes
          && CryptographicOperations.FixedTimeEquals(expectedDigest, actualDigest);
+   }
+
+   private static int CompareUtf8Ordinal(string a, string b)
+   {
+      var enumA = a.EnumerateRunes();
+      var enumB = b.EnumerateRunes();
+
+      while (true)
+      {
+         var hasA = enumA.MoveNext();
+         var hasB = enumB.MoveNext();
+
+         if (!hasA || !hasB)
+         {
+            return hasA.CompareTo(hasB);
+         }
+
+         var cmp = enumA.Current.Value.CompareTo(enumB.Current.Value);
+
+         if (cmp != 0)
+         {
+            return cmp;
+         }
+      }
    }
 
    private static string EscapeLikePattern(string prefix)

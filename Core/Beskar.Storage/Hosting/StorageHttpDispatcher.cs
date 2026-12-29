@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Beskar.Memory.Results;
 using Beskar.Storage.Assets;
 using Beskar.Storage.Contracts.Enums;
 using Beskar.Storage.Contracts.Interfaces;
@@ -325,15 +326,19 @@ public sealed class StorageHttpDispatcher
       }
 
       var output = result.Success;
+      var cacheControl = expMs is not null
+         ? "private, no-store"
+         : _options.RequireAuthForMedia
+            ? "private, max-age=3600, must-revalidate"
+            : "public, max-age=31536000, immutable";
+
       var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
       {
          ["ETag"] = output.ETag,
          ["Vary"] = _options.RequireAuthForMedia ? "Accept, Authorization, X-Api-Key" : "Accept",
          ["X-Content-Type-Options"] = "nosniff",
          ["X-Beskar-Dimensions"] = $"{output.Width.ToString(CultureInfo.InvariantCulture)}x{output.Height.ToString(CultureInfo.InvariantCulture)}",
-         ["Cache-Control"] = _options.RequireAuthForMedia
-            ? "private, max-age=3600, must-revalidate"
-            : "public, max-age=31536000, immutable"
+         ["Cache-Control"] = cacheControl
       };
 
       if (request.TryGetHeader("If-None-Match", out var inm) && StorageHeaderSanitizer.ETagMatches(inm, output.ETag))
@@ -423,7 +428,14 @@ public sealed class StorageHttpDispatcher
       }
 
       var bytes = buffer.WrittenMemory.ToArray();
-      return new StorageHttpResponse(200, "application/json; charset=utf-8", bytes.Length, bytes);
+      Dictionary<string, string>? setHeaders = requireSetAuth
+         ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+         {
+            ["Cache-Control"] = "private, no-store",
+            ["Vary"] = "Authorization, X-Api-Key"
+         }
+         : null;
+      return new StorageHttpResponse(200, "application/json; charset=utf-8", bytes.Length, bytes, headers: setHeaders);
    }
 
    private async ValueTask<StorageHttpResponse?> HandleApiAsync(StorageHttpRequest request, string method, string remainder, CancellationToken ct)
@@ -474,7 +486,7 @@ public sealed class StorageHttpDispatcher
                   : CreateErrorJsonResponse(StorageError.Unauthorized("Missing or invalid API key."));
             }
 
-            return await HandleBlobReadOrHeadAsync(request, store, rawKey, isHead: method == "HEAD", overrideDisposition: null, ct).ConfigureAwait(false);
+            return await HandleBlobReadOrHeadAsync(request, store, rawKey, isHead: method == "HEAD", overrideDisposition: null, isPrivateResponse: _options.RequireAuthForReads, isExpiringSigned: false, ct).ConfigureAwait(false);
          }
 
          if (method == "PUT")
@@ -550,7 +562,7 @@ public sealed class StorageHttpDispatcher
       {
          if (!TrySplitStoreAndKey(remainder["/signed".Length..], out var store, out var rawKey))
          {
-            return CreateErrorJsonResponse(StorageError.InvalidKey("Signed route must specify store and key."));
+            return CreateErrorResponse(StorageError.InvalidKey("Signed route must specify store and key."), isHead: method == "HEAD");
          }
 
          return await HandleSignedExecutionAsync(request, method, store, rawKey, ct).ConfigureAwait(false);
@@ -667,14 +679,14 @@ public sealed class StorageHttpDispatcher
       var writeMode = BlobWriteMode.Overwrite;
       string? ifMatch = null;
 
-      if (request.TryGetHeader("If-None-Match", out var inm) && string.Equals(inm.Trim(), "*", StringComparison.Ordinal))
-      {
-         writeMode = BlobWriteMode.CreateOnly;
-      }
-      else if (request.TryGetHeader("If-Match", out var im) && !string.IsNullOrWhiteSpace(im))
+      if (request.TryGetHeader("If-Match", out var im) && !string.IsNullOrWhiteSpace(im))
       {
          writeMode = BlobWriteMode.IfMatch;
          ifMatch = im;
+      }
+      else if (request.TryGetHeader("If-None-Match", out var inm) && string.Equals(inm.Trim(), "*", StringComparison.Ordinal))
+      {
+         writeMode = BlobWriteMode.CreateOnly;
       }
 
       var verifyMagic = !_options.AllowClientMimeVerificationBypass
@@ -694,7 +706,17 @@ public sealed class StorageHttpDispatcher
          StoreName = store
       };
 
-      var putRes = await _router.PutAsync(keyRes.Success, request.Body, putOpts, store, ct).ConfigureAwait(false);
+      using var boundedBody = new BoundedRequestStream(request.Body, _options.MaxUploadBytes);
+      Result<BlobMetadata, StorageError> putRes;
+
+      try
+      {
+         putRes = await _router.PutAsync(keyRes.Success, boundedBody, putOpts, store, ct).ConfigureAwait(false);
+      }
+      catch (InvalidDataException) when (boundedBody.LimitExceeded)
+      {
+         return CreateErrorJsonResponse(StorageError.PayloadTooLarge("Uploaded payload exceeds maximum upload size.", store, keyRes.Success.Value));
+      }
 
       if (putRes.Failed)
       {
@@ -710,6 +732,8 @@ public sealed class StorageHttpDispatcher
       string rawKey,
       bool isHead,
       string? overrideDisposition,
+      bool isPrivateResponse,
+      bool isExpiringSigned,
       CancellationToken ct)
    {
       var keyRes = BlobKey.TryCreate(rawKey);
@@ -752,7 +776,7 @@ public sealed class StorageHttpDispatcher
             return new StorageHttpResponse(412);
          }
 
-         var headHeaders = BuildBlobHeaders(meta, overrideDisposition);
+         var headHeaders = BuildBlobHeaders(meta, overrideDisposition, isPrivateResponse, isExpiringSigned);
 
          if (!string.IsNullOrEmpty(ifNoneMatch) && StorageHeaderSanitizer.ETagMatches(ifNoneMatch, meta.ETag))
          {
@@ -764,30 +788,13 @@ public sealed class StorageHttpDispatcher
             return new StorageHttpResponse(304, headers: headHeaders);
          }
 
-         return new StorageHttpResponse(200, meta.ContentType, meta.ContentLength, headers: headHeaders);
+         return new StorageHttpResponse(200, SanitizeResponseContentType(meta.ContentType), meta.ContentLength, headers: headHeaders);
       }
 
       var rangeHeader = request.TryGetHeader("Range", out var rh) ? rh : null;
       var ifRangeHeader = request.TryGetHeader("If-Range", out var ir) ? ir : null;
       var rangeStatus = ParseSingleByteRange(rangeHeader, out var rangeStart, out var rangeLen, out var suffixLen);
-
-      if (rangeStatus == RangeParseStatus.Valid && !string.IsNullOrWhiteSpace(ifRangeHeader))
-      {
-         var metaForIfRange = await _router.GetMetadataAsync(keyRes.Success, store, ct).ConfigureAwait(false);
-
-         if (metaForIfRange.Failed)
-         {
-            return CreateErrorJsonResponse(metaForIfRange.Error);
-         }
-
-         if (!EvaluateIfRange(ifRangeHeader, metaForIfRange.Success))
-         {
-            rangeStatus = RangeParseStatus.Ignored;
-            rangeStart = null;
-            rangeLen = null;
-            suffixLen = null;
-         }
-      }
+      string? ifRangeBoundETag = null;
 
       if (rangeStatus == RangeParseStatus.Malformed)
       {
@@ -798,21 +805,71 @@ public sealed class StorageHttpDispatcher
             return CreateErrorJsonResponse(metaCheck.Error);
          }
 
+         var preCondResp = EvaluateGetConditionalsEarly(metaCheck.Success, ifMatch, ifNoneMatch, ifModifiedSince, ifUnmodifiedSince, overrideDisposition, isPrivateResponse, isExpiringSigned);
+
+         if (preCondResp is not null)
+         {
+            return preCondResp;
+         }
+
          var errResp = CreateErrorJsonResponse(StorageError.InvalidRange("Malformed Range header.", store, keyRes.Success.Value));
          errResp.Headers["Content-Range"] = $"bytes */{metaCheck.Success.ContentLength.ToString(CultureInfo.InvariantCulture)}";
          return errResp;
       }
 
+      if (rangeStatus == RangeParseStatus.Valid && !string.IsNullOrWhiteSpace(ifRangeHeader))
+      {
+         var metaForIfRange = await _router.GetMetadataAsync(keyRes.Success, store, ct).ConfigureAwait(false);
+
+         if (metaForIfRange.Failed)
+         {
+            return CreateErrorJsonResponse(metaForIfRange.Error);
+         }
+
+         var preCondResp = EvaluateGetConditionalsEarly(metaForIfRange.Success, ifMatch, ifNoneMatch, ifModifiedSince, ifUnmodifiedSince, overrideDisposition, isPrivateResponse, isExpiringSigned);
+
+         if (preCondResp is not null)
+         {
+            return preCondResp;
+         }
+
+         if (EvaluateIfRange(ifRangeHeader, metaForIfRange.Success))
+         {
+            ifRangeBoundETag = metaForIfRange.Success.ETag;
+         }
+         else
+         {
+            rangeStatus = RangeParseStatus.Ignored;
+            rangeStart = null;
+            rangeLen = null;
+            suffixLen = null;
+         }
+      }
+
+      var effectiveIfMatch = string.IsNullOrEmpty(ifMatch) ? ifRangeBoundETag : ifMatch;
       var readRes = await _router.OpenReadAsync(keyRes.Success, new BlobReadOptions
       {
          RangeStart = rangeStart,
          RangeLength = rangeLen,
          SuffixLength = suffixLen,
-         IfMatchETag = ifMatch,
+         IfMatchETag = effectiveIfMatch,
          IfNoneMatchETag = ifNoneMatch,
          IfModifiedSince = ifModifiedSince,
          IfUnmodifiedSince = ifUnmodifiedSince
       }, store, ct).ConfigureAwait(false);
+
+      if (readRes.Failed
+         && readRes.Error.Code == StorageErrorCode.PreconditionFailed
+         && string.IsNullOrEmpty(ifMatch)
+         && ifRangeBoundETag is not null)
+      {
+         readRes = await _router.OpenReadAsync(keyRes.Success, new BlobReadOptions
+         {
+            IfNoneMatchETag = ifNoneMatch,
+            IfModifiedSince = ifModifiedSince,
+            IfUnmodifiedSince = ifUnmodifiedSince
+         }, store, ct).ConfigureAwait(false);
+      }
 
       if (readRes.Failed)
       {
@@ -827,7 +884,8 @@ public sealed class StorageHttpDispatcher
       }
 
       var handle = readRes.Success;
-      var headers = BuildBlobHeaders(handle.Metadata, overrideDisposition);
+      var headers = BuildBlobHeaders(handle.Metadata, overrideDisposition, isPrivateResponse, isExpiringSigned);
+      var safeContentType = SanitizeResponseContentType(handle.Metadata.ContentType);
 
       if (handle.NotModified)
       {
@@ -838,10 +896,10 @@ public sealed class StorageHttpDispatcher
       if (handle.IsPartialContent)
       {
          headers["Content-Range"] = $"bytes {handle.RangeStart.ToString(CultureInfo.InvariantCulture)}-{handle.RangeEnd.ToString(CultureInfo.InvariantCulture)}/{handle.TotalLength.ToString(CultureInfo.InvariantCulture)}";
-         return new StorageHttpResponse(206, handle.Metadata.ContentType, handle.Length, bodyStream: handle.Content, ownedResource: handle, headers: headers);
+         return new StorageHttpResponse(206, safeContentType, handle.Length, bodyStream: handle.Content, ownedResource: handle, headers: headers);
       }
 
-      return new StorageHttpResponse(200, handle.Metadata.ContentType, handle.Length, bodyStream: handle.Content, ownedResource: handle, headers: headers);
+      return new StorageHttpResponse(200, safeContentType, handle.Length, bodyStream: handle.Content, ownedResource: handle, headers: headers);
    }
 
    private async ValueTask<StorageHttpResponse> HandleDeletePrefixAsync(StorageHttpRequest request, string storeName, CancellationToken ct)
@@ -921,14 +979,14 @@ public sealed class StorageHttpDispatcher
       if (!TryGetOptionalJsonString(root, "sourceStore", out var srcStore)
          || !TryGetOptionalJsonString(root, "destinationStore", out var dstStore)
          || !TryGetOptionalJsonString(root, "sourceKey", out var srcKeyRaw)
-         || !TryGetOptionalJsonString(root, "destinationKey", out var dstKeyRaw))
+         || !TryGetOptionalJsonString(root, "destinationKey", out var dstKeyRaw)
+         || !TryGetOptionalJsonBool(root, "move", defaultValue: false, out var move)
+         || !TryGetOptionalJsonBool(root, "overwrite", defaultValue: true, out var overwrite))
       {
-         return CreateErrorJsonResponse(StorageError.InvalidArgument("Transfer string properties must be strings or null."));
+         return CreateErrorJsonResponse(StorageError.InvalidArgument("One or more transfer fields have an invalid JSON type."));
       }
 
       dstKeyRaw ??= srcKeyRaw;
-      var move = root.TryGetProperty("move", out var mv) && mv.ValueKind == JsonValueKind.True;
-      var overwrite = !root.TryGetProperty("overwrite", out var ov) || ov.ValueKind != JsonValueKind.False;
 
       var srcKeyRes = BlobKey.TryCreate(srcKeyRaw.AsSpan());
       var dstKeyRes = BlobKey.TryCreate(dstKeyRaw.AsSpan());
@@ -984,18 +1042,16 @@ public sealed class StorageHttpDispatcher
          || !TryGetOptionalJsonString(root, "key", out var keyRaw)
          || !TryGetOptionalJsonString(root, "method", out var methodRaw)
          || !TryGetOptionalJsonString(root, "contentType", out var ctHeader)
-         || !TryGetOptionalJsonString(root, "contentDisposition", out var cdHeader))
+         || !TryGetOptionalJsonString(root, "contentDisposition", out var cdHeader)
+         || !TryGetOptionalJsonInt32(root, "expiresSeconds", out var expSecOpt)
+         || !TryGetOptionalJsonInt32(root, "expiresInSeconds", out var expInSecOpt)
+         || !TryGetOptionalJsonInt64(root, "maxContentLength", out var maxLen))
       {
-         return CreateErrorJsonResponse(StorageError.InvalidArgument("Presign string properties must be strings or null."));
+         return CreateErrorJsonResponse(StorageError.InvalidArgument("One or more presign fields have an invalid JSON type."));
       }
 
       methodRaw ??= "GET";
-      var expiresSec = root.TryGetProperty("expiresSeconds", out var exp) && exp.ValueKind == JsonValueKind.Number && exp.TryGetInt32(out var s)
-         ? s
-         : root.TryGetProperty("expiresInSeconds", out var expIn) && expIn.ValueKind == JsonValueKind.Number && expIn.TryGetInt32(out var sIn)
-            ? sIn
-            : 900;
-      long? maxLen = root.TryGetProperty("maxContentLength", out var mlEl) && mlEl.ValueKind == JsonValueKind.Number && mlEl.TryGetInt64(out var ml) ? ml : null;
+      var expiresSec = expSecOpt ?? expInSecOpt ?? 900;
 
       var keyRes = BlobKey.TryCreate(keyRaw.AsSpan());
 
@@ -1049,16 +1105,18 @@ public sealed class StorageHttpDispatcher
       string rawKey,
       CancellationToken ct)
    {
+      var isHead = string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase);
+
       if (_presignSigner is null)
       {
-         return CreateErrorJsonResponse(StorageError.Unsupported("Self-hosted presign signer is not configured."));
+         return CreateErrorResponse(StorageError.Unsupported("Self-hosted presign signer is not configured."), isHead);
       }
 
       var keyRes = BlobKey.TryCreate(rawKey);
 
       if (keyRes.Failed)
       {
-         return CreateErrorJsonResponse(keyRes.Error);
+         return CreateErrorResponse(keyRes.Error, isHead);
       }
 
       if (!TryParsePresignMethod(method, out var presignMethod))
@@ -1086,7 +1144,7 @@ public sealed class StorageHttpDispatcher
 
       if (presignMethod is PresignMethod.Get or PresignMethod.Head)
       {
-         return await HandleBlobReadOrHeadAsync(request, store, rawKey, presignMethod == PresignMethod.Head, claims.ContentDisposition, ct).ConfigureAwait(false);
+         return await HandleBlobReadOrHeadAsync(request, store, rawKey, presignMethod == PresignMethod.Head, claims.ContentDisposition, isPrivateResponse: false, isExpiringSigned: true, ct).ConfigureAwait(false);
       }
 
       if (presignMethod == PresignMethod.Put)
@@ -1095,13 +1153,24 @@ public sealed class StorageHttpDispatcher
             ? Math.Min(claims.MaxContentLength.Value, _options.MaxUploadBytes)
             : _options.MaxUploadBytes;
 
-         var putRes = await _router.PutAsync(keyRes.Success, request.Body, new BlobPutOptions
+         using var boundedSignedBody = new BoundedRequestStream(request.Body, effectiveMax);
+         Result<BlobMetadata, StorageError> putRes;
+
+         try
          {
-            ContentType = claims.RequiredContentType ?? request.GetEffectiveContentType(),
-            MaxBytes = effectiveMax,
-            VerifyMagicBytes = true,
-            StoreName = store
-         }, store, ct).ConfigureAwait(false);
+            putRes = await _router.PutAsync(keyRes.Success, boundedSignedBody, new BlobPutOptions
+            {
+               ContentType = claims.RequiredContentType ?? request.GetEffectiveContentType(),
+               ContentDisposition = claims.ContentDisposition,
+               MaxBytes = effectiveMax,
+               VerifyMagicBytes = true,
+               StoreName = store
+            }, store, ct).ConfigureAwait(false);
+         }
+         catch (InvalidDataException) when (boundedSignedBody.LimitExceeded)
+         {
+            return CreateErrorJsonResponse(StorageError.PayloadTooLarge("Signed upload exceeds maximum allowed size.", store, keyRes.Success.Value));
+         }
 
          return putRes.Failed ? CreateErrorJsonResponse(putRes.Error) : CreateMetadataJsonResponse(putRes.Success, 201);
       }
@@ -1174,22 +1243,87 @@ public sealed class StorageHttpDispatcher
       }
    }
 
-   private static Dictionary<string, string> BuildBlobHeaders(BlobMetadata meta, string? overrideDisposition)
+   private static StorageHttpResponse? EvaluateGetConditionalsEarly(
+      BlobMetadata meta,
+      string? ifMatch,
+      string? ifNoneMatch,
+      DateTimeOffset? ifModifiedSince,
+      DateTimeOffset? ifUnmodifiedSince,
+      string? overrideDisposition,
+      bool isPrivateResponse,
+      bool isExpiringSigned)
+   {
+      if (!string.IsNullOrEmpty(ifMatch) && !StorageHeaderSanitizer.ETagMatches(ifMatch, meta.ETag, strongComparison: true))
+      {
+         return CreateErrorJsonResponse(StorageError.PreconditionFailed("If-Match ETag did not match.", meta.StoreName, meta.Key.Value));
+      }
+
+      var dateCheck = StorageHeaderSanitizer.EvaluateConditionalDates(
+         meta.LastModifiedUtc,
+         ifUnmodifiedSince,
+         ifModifiedSince,
+         !string.IsNullOrEmpty(ifMatch),
+         !string.IsNullOrEmpty(ifNoneMatch));
+
+      if (dateCheck.PreconditionFailed)
+      {
+         return CreateErrorJsonResponse(StorageError.PreconditionFailed("If-Unmodified-Since precondition failed.", meta.StoreName, meta.Key.Value));
+      }
+
+      if ((!string.IsNullOrEmpty(ifNoneMatch) && StorageHeaderSanitizer.ETagMatches(ifNoneMatch, meta.ETag))
+         || dateCheck.NotModified)
+      {
+         return new StorageHttpResponse(304, headers: BuildBlobHeaders(meta, overrideDisposition, isPrivateResponse, isExpiringSigned));
+      }
+
+      return null;
+   }
+
+   private static string SanitizeResponseContentType(string? contentType)
+      => !string.IsNullOrWhiteSpace(contentType) && StorageHeaderSanitizer.IsSafeOptionalContentType(contentType)
+         ? contentType
+         : "application/octet-stream";
+
+   private static Dictionary<string, string> BuildBlobHeaders(
+      BlobMetadata meta,
+      string? overrideDisposition,
+      bool isPrivateResponse,
+      bool isExpiringSigned)
    {
       var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
       {
-         ["ETag"] = meta.ETag,
          ["Accept-Ranges"] = "bytes",
          ["X-Content-Type-Options"] = "nosniff",
          ["Last-Modified"] = meta.LastModifiedUtc.UtcDateTime.ToString("R", CultureInfo.InvariantCulture)
       };
 
-      if (!string.IsNullOrEmpty(meta.Sha256Hex))
+      if (!string.IsNullOrEmpty(meta.ETag) && StorageHeaderSanitizer.IsSafeOptionalHeaderValue(meta.ETag))
+      {
+         headers["ETag"] = meta.ETag;
+      }
+
+      var encodingToken = AcceptEncodingNegotiator.ToHeaderToken(meta.ContentEncoding);
+
+      if (encodingToken is not null)
+      {
+         headers["Content-Encoding"] = encodingToken;
+      }
+
+      if (!string.IsNullOrEmpty(meta.Sha256Hex) && StorageHeaderSanitizer.IsSafeOptionalHeaderValue(meta.Sha256Hex))
       {
          headers["X-Beskar-Sha256"] = meta.Sha256Hex;
       }
 
-      if (!string.IsNullOrEmpty(meta.CacheControl) && StorageHeaderSanitizer.IsSafeOptionalHeaderValue(meta.CacheControl))
+      if (isExpiringSigned)
+      {
+         headers["Cache-Control"] = "private, no-store";
+      }
+      else if (isPrivateResponse)
+      {
+         headers["Vary"] = "Authorization, X-Api-Key";
+         headers["Cache-Control"] = SanitizePrivateCacheControl(meta.CacheControl);
+      }
+      else if (!string.IsNullOrEmpty(meta.CacheControl) && StorageHeaderSanitizer.IsSafeOptionalHeaderValue(meta.CacheControl))
       {
          headers["Cache-Control"] = meta.CacheControl;
       }
@@ -1207,6 +1341,42 @@ public sealed class StorageHttpDispatcher
       }
 
       return headers;
+   }
+
+   private static string SanitizePrivateCacheControl(string? configuredCacheControl)
+   {
+      if (string.IsNullOrWhiteSpace(configuredCacheControl)
+         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(configuredCacheControl))
+      {
+         return "private, no-store";
+      }
+
+      var parts = configuredCacheControl.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+      var filtered = new List<string>(parts.Length + 1);
+      var hasPrivate = false;
+
+      for (var i = 0; i < parts.Length; i++)
+      {
+         if (string.Equals(parts[i], "public", StringComparison.OrdinalIgnoreCase)
+            || parts[i].StartsWith("s-maxage=", StringComparison.OrdinalIgnoreCase))
+         {
+            continue;
+         }
+
+         if (string.Equals(parts[i], "private", StringComparison.OrdinalIgnoreCase))
+         {
+            hasPrivate = true;
+         }
+
+         filtered.Add(parts[i]);
+      }
+
+      if (!hasPrivate)
+      {
+         filtered.Insert(0, "private");
+      }
+
+      return string.Join(", ", filtered);
    }
 
    private static bool RequiresSandboxCsp(string contentType)
@@ -1252,6 +1422,66 @@ public sealed class StorageHttpDispatcher
       return false;
    }
 
+   private static bool TryGetOptionalJsonBool(JsonElement obj, string propertyName, bool defaultValue, out bool value)
+   {
+      value = defaultValue;
+
+      if (!obj.TryGetProperty(propertyName, out var el) || el.ValueKind == JsonValueKind.Null)
+      {
+         return true;
+      }
+
+      if (el.ValueKind == JsonValueKind.True)
+      {
+         value = true;
+         return true;
+      }
+
+      if (el.ValueKind == JsonValueKind.False)
+      {
+         value = false;
+         return true;
+      }
+
+      return false;
+   }
+
+   private static bool TryGetOptionalJsonInt32(JsonElement obj, string propertyName, out int? value)
+   {
+      value = null;
+
+      if (!obj.TryGetProperty(propertyName, out var el) || el.ValueKind == JsonValueKind.Null)
+      {
+         return true;
+      }
+
+      if (el.ValueKind != JsonValueKind.Number || !el.TryGetInt32(out var parsed))
+      {
+         return false;
+      }
+
+      value = parsed;
+      return true;
+   }
+
+   private static bool TryGetOptionalJsonInt64(JsonElement obj, string propertyName, out long? value)
+   {
+      value = null;
+
+      if (!obj.TryGetProperty(propertyName, out var el) || el.ValueKind == JsonValueKind.Null)
+      {
+         return true;
+      }
+
+      if (el.ValueKind != JsonValueKind.Number || !el.TryGetInt64(out var parsed))
+      {
+         return false;
+      }
+
+      value = parsed;
+      return true;
+   }
+
    private static bool TryParsePresignMethod(string? method, out PresignMethod parsed)
    {
       switch (method?.ToUpperInvariant())
@@ -1289,7 +1519,7 @@ public sealed class StorageHttpDispatcher
 
       if (trimmed.StartsWith('"'))
       {
-         return StorageHeaderSanitizer.ETagMatches(trimmed, meta.ETag, strongComparison: true);
+         return StorageHeaderSanitizer.ExactStrongETagEquals(trimmed, meta.ETag);
       }
 
       if (DateTimeOffset.TryParse(trimmed, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var date))

@@ -86,7 +86,7 @@ public sealed class BeskarStorageWebHostOptions
       var requireMediaSetAuth = ParseNullableBool(mediaSection["RequireAuthForMediaSet"]);
 
       var s3Section = section.GetSection("S3Gateway");
-      var s3Enabled = ParseBool(s3Section["Enabled"] ?? section["EnableS3Gateway"], false);
+      var s3Enabled = ParseBool(section["EnableS3Gateway"] ?? s3Section["Enabled"], false);
       S3GatewayOptions? s3Options = null;
 
       if (s3Enabled)

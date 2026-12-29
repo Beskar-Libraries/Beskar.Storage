@@ -16,9 +16,16 @@ internal static class LocalDiskMetadataSerializer
 {
    private const uint Magic = 0x42534D31;
    private const byte Version = 1;
+   private const int MaxDictionaryEntries = 4096;
+   private const int MaxMetadataBytes = 1024 * 1024;
 
    public static byte[] Serialize(BlobMetadata metadata, string dataFileName)
    {
+      if (metadata.CustomMetadata.Count > MaxDictionaryEntries || metadata.Tags.Count > MaxDictionaryEntries)
+      {
+         throw new InvalidOperationException("Blob custom metadata or tags exceed the maximum supported entry count.");
+      }
+
       Span<byte> stack = stackalloc byte[512];
       var writer = new BufferWriter<byte>(stack);
 
@@ -43,6 +50,11 @@ internal static class LocalDiskMetadataSerializer
          WriteNullableString(ref writer, metadata.VersionId);
          WriteDictionary(ref writer, metadata.CustomMetadata);
          WriteDictionary(ref writer, metadata.Tags);
+
+         if (writer.WrittenSpan.Length > MaxMetadataBytes)
+         {
+            throw new InvalidOperationException("Serialized blob metadata exceeds maximum supported sidecar size.");
+         }
 
          return writer.WrittenSpan.ToArray();
       }
@@ -313,7 +325,7 @@ internal static class LocalDiskMetadataSerializer
 
    private static bool TryReadDictionary(ReadOnlySpan<byte> bytes, ref int offset, out IReadOnlyDictionary<string, string> value)
    {
-      if (!TryReadInt32(bytes, ref offset, out var count) || count < 0 || count > 4096)
+      if (!TryReadInt32(bytes, ref offset, out var count) || count < 0 || count > MaxDictionaryEntries)
       {
          value = ReadOnlyDictionary<string, string>.Empty;
          return false;

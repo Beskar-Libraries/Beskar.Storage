@@ -111,6 +111,17 @@ public sealed class BeskarAuditStorageObserver : IStorageObserver
       }
 
       var len = Math.Min(value.Length, maxLength);
+
+      if (len < value.Length && len > 0 && char.IsHighSurrogate(value[len - 1]))
+      {
+         len--;
+      }
+
+      if (len == 0)
+      {
+         return string.Empty;
+      }
+
       var needsClean = len < value.Length;
 
       if (!needsClean)
@@ -119,7 +130,7 @@ public sealed class BeskarAuditStorageObserver : IStorageObserver
          {
             var ch = value[i];
 
-            if (ch < 0x20 || ch == 0x7F)
+            if (IsUnsafeAuditChar(ch) || IsUnpairedSurrogate(value, i, len))
             {
                needsClean = true;
                break;
@@ -137,9 +148,33 @@ public sealed class BeskarAuditStorageObserver : IStorageObserver
          for (var i = 0; i < span.Length; i++)
          {
             var ch = src[i];
-            span[i] = ch < 0x20 || ch == 0x7F ? ' ' : ch;
+            span[i] = IsUnsafeAuditChar(ch) || IsUnpairedSurrogate(src, i, span.Length) ? ' ' : ch;
          }
       });
+   }
+
+   private static bool IsUnsafeAuditChar(char ch)
+      => ch < 0x20
+         || (ch >= 0x7F && ch <= 0x9F)
+         || ch is '\u2028' or '\u2029' or '\u200E' or '\u200F' or '\u061C'
+         || (ch >= '\u202A' && ch <= '\u202E')
+         || (ch >= '\u2066' && ch <= '\u2069');
+
+   private static bool IsUnpairedSurrogate(string source, int index, int length)
+   {
+      var ch = source[index];
+
+      if (char.IsHighSurrogate(ch))
+      {
+         return index + 1 >= length || !char.IsLowSurrogate(source[index + 1]);
+      }
+
+      if (char.IsLowSurrogate(ch))
+      {
+         return index == 0 || !char.IsHighSurrogate(source[index - 1]);
+      }
+
+      return false;
    }
 
    private static AuditSeverity ClassifySeverity(StorageEvent storageEvent)

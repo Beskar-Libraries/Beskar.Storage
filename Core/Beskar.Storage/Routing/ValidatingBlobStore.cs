@@ -24,6 +24,11 @@ public sealed class ValidatingBlobStore : IBlobStore
       ArgumentNullException.ThrowIfNull(inner);
       ArgumentNullException.ThrowIfNull(mimeInspector);
 
+      if (maxBlobBytes is <= 0)
+      {
+         throw new ArgumentOutOfRangeException(nameof(maxBlobBytes), "Max blob bytes must be greater than zero.");
+      }
+
       _inner = inner;
       _mimeInspector = mimeInspector;
       _maxBlobBytes = maxBlobBytes;
@@ -36,7 +41,7 @@ public sealed class ValidatingBlobStore : IBlobStore
    public string ProviderKind => _inner.ProviderKind;
 
    /// <inheritdoc />
-   public StorageCapability Capabilities => _inner.Capabilities;
+   public StorageCapability Capabilities => _inner.Capabilities & ~(StorageCapability.MultipartUpload | StorageCapability.ExpirationSweep);
 
    /// <inheritdoc />
    public async ValueTask<Result<BlobMetadata, StorageError>> PutAsync(
@@ -67,14 +72,14 @@ public sealed class ValidatingBlobStore : IBlobStore
       {
          peekable = await PeekableStream.CreateAsync(sourceStream, MagicMimeInspector.RecommendedHeaderBytes, leaveOpen: true, ct).ConfigureAwait(false);
       }
-      catch (InvalidDataException)
+      catch (InvalidDataException) when (bounded is { LimitExceeded: true })
       {
          return new(StorageError.PayloadTooLarge("Upload exceeds store validation limit.", Name, key.Value));
       }
 
       using (peekable)
       {
-         var verify = _mimeInspector.Verify(peekable.PeekedSpan, key, opts.ContentType);
+         var verify = MagicMimeInspector.VerifyForOptions(_mimeInspector, peekable.PeekedSpan, key, opts);
 
          if (verify.Failed)
          {
@@ -100,7 +105,7 @@ public sealed class ValidatingBlobStore : IBlobStore
          {
             return await _inner.PutAsync(key, peekable, updatedOpts, ct).ConfigureAwait(false);
          }
-         catch (InvalidDataException)
+         catch (InvalidDataException) when (bounded is { LimitExceeded: true })
          {
             return new(StorageError.PayloadTooLarge("Upload exceeds store validation limit.", Name, key.Value));
          }
@@ -135,7 +140,7 @@ public sealed class ValidatingBlobStore : IBlobStore
          ? content.Span[..MagicMimeInspector.RecommendedHeaderBytes]
          : content.Span;
 
-      var verify = _mimeInspector.Verify(header, key, opts.ContentType);
+      var verify = MagicMimeInspector.VerifyForOptions(_mimeInspector, header, key, opts);
 
       if (verify.Failed)
       {
@@ -185,12 +190,107 @@ public sealed class ValidatingBlobStore : IBlobStore
       => _inner.ListAsync(options, ct);
 
    /// <inheritdoc />
-   public ValueTask<Result<BlobMetadata, StorageError>> CopyAsync(BlobKey sourceKey, BlobKey destinationKey, bool overwrite = true, CancellationToken ct = default)
-      => _inner.CopyAsync(sourceKey, destinationKey, overwrite, ct);
+   public async ValueTask<Result<BlobMetadata, StorageError>> CopyAsync(BlobKey sourceKey, BlobKey destinationKey, bool overwrite = true, CancellationToken ct = default)
+   {
+      var metaRes = await _inner.GetMetadataAsync(sourceKey, ct).ConfigureAwait(false);
+
+      if (metaRes.Failed)
+      {
+         return metaRes;
+      }
+
+      var srcMeta = metaRes.Success;
+
+      if (_maxBlobBytes is not null && srcMeta.ContentLength > _maxBlobBytes.Value)
+      {
+         return new(StorageError.PayloadTooLarge("Copied blob exceeds store validation limit.", Name, destinationKey.Value));
+      }
+
+      byte[] headerBytes = [];
+
+      if (srcMeta.ContentLength > 0)
+      {
+         var headRead = await _inner.OpenReadAsync(
+            sourceKey,
+            new BlobReadOptions
+            {
+               RangeStart = 0,
+               RangeLength = Math.Min(srcMeta.ContentLength, MagicMimeInspector.RecommendedHeaderBytes),
+               IfMatchETag = srcMeta.ETag
+            },
+            ct).ConfigureAwait(false);
+
+         if (headRead.Failed)
+         {
+            return new(headRead.Error);
+         }
+
+         await using var handle = headRead.Success;
+         var toRead = (int)Math.Min(handle.Length, MagicMimeInspector.RecommendedHeaderBytes);
+         headerBytes = new byte[toRead];
+         var offset = 0;
+
+         while (offset < toRead)
+         {
+            var r = await handle.Content.ReadAsync(headerBytes.AsMemory(offset, toRead - offset), ct).ConfigureAwait(false);
+
+            if (r == 0)
+            {
+               break;
+            }
+
+            offset += r;
+         }
+
+         if (offset < headerBytes.Length)
+         {
+            headerBytes = headerBytes[..offset];
+         }
+      }
+
+      var verifyOpts = new BlobPutOptions
+      {
+         ContentType = srcMeta.ContentType,
+         ContentEncoding = srcMeta.ContentEncoding
+      };
+      var verify = MagicMimeInspector.VerifyForOptions(_mimeInspector, headerBytes, destinationKey, verifyOpts);
+
+      if (verify.Failed)
+      {
+         return new(verify.Error with { StoreName = Name });
+      }
+
+      return await _inner.CopyAsync(sourceKey, destinationKey, overwrite, ct).ConfigureAwait(false);
+   }
 
    /// <inheritdoc />
    public ValueTask<Result<PresignedUrlResult, StorageError>> CreatePresignedUrlAsync(PresignedUrlRequest request, CancellationToken ct = default)
-      => _inner.CreatePresignedUrlAsync(request, ct);
+   {
+      ArgumentNullException.ThrowIfNull(request);
+
+      if (request.Method == PresignMethod.Put)
+      {
+         if (_mimeInspector is MagicMimeInspector magic)
+         {
+            var policyCheck = magic.VerifyCompressed([], request.Key, request.ContentType, ContentCompression.Brotli);
+
+            if (policyCheck.Failed)
+            {
+               return ValueTask.FromResult(new Result<PresignedUrlResult, StorageError>(policyCheck.Error with { StoreName = Name }));
+            }
+         }
+
+         if (_maxBlobBytes is not null)
+         {
+            var cappedMax = request.MaxContentLength is null
+               ? _maxBlobBytes.Value
+               : Math.Min(request.MaxContentLength.Value, _maxBlobBytes.Value);
+            request = request with { MaxContentLength = cappedMax };
+         }
+      }
+
+      return _inner.CreatePresignedUrlAsync(request, ct);
+   }
 
    /// <inheritdoc />
    public ValueTask<BlobStoreHealth> CheckHealthAsync(CancellationToken ct = default)

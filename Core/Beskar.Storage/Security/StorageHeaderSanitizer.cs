@@ -211,14 +211,9 @@ public static class StorageHeaderSanitizer
          var candidate = comma >= 0 ? headerSpan[..comma].Trim() : headerSpan.Trim();
          headerSpan = comma >= 0 ? headerSpan[(comma + 1)..] : [];
 
-         if (candidate.IsEmpty)
+         if (candidate.IsEmpty || candidate is "*")
          {
             continue;
-         }
-
-         if (candidate is "*")
-         {
-            return true;
          }
 
          if (strongComparison && IsWeakETag(candidate))

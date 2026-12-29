@@ -228,7 +228,7 @@ public sealed partial class StorageGenerator
 
       if (string.Equals(pascal, typeName, StringComparison.Ordinal)
          || IsReservedBucketMemberName(pascal)
-         || (typeSymbol.IsRecord && IsSynthesizedRecordMemberName(pascal)))
+         || (typeSymbol.IsRecord && IsSynthesizedRecordMemberName(typeSymbol, pascal)))
       {
          builder.Add(MemberNameCollision.Id, location, pascal, typeName);
          hasError = true;
@@ -687,12 +687,32 @@ public sealed partial class StorageGenerator
       return true;
    }
 
-   private static bool IsSynthesizedRecordMemberName(string identifier)
-      => identifier is "Equals"
+   private static bool IsSynthesizedRecordMemberName(INamedTypeSymbol typeSymbol, string identifier)
+   {
+      if (identifier is "Equals"
          or "GetHashCode"
          or "ToString"
          or "EqualityContract"
-         or "PrintMembers";
+         or "PrintMembers")
+      {
+         return true;
+      }
+
+      if (identifier == "Deconstruct")
+      {
+         var members = typeSymbol.GetMembers("Deconstruct");
+
+         for (var i = 0; i < members.Length; i++)
+         {
+            if (members[i] is IMethodSymbol)
+            {
+               return true;
+            }
+         }
+      }
+
+      return false;
+   }
 
    private static bool IsReservedBucketMemberName(string identifier)
       => identifier is "BucketName"
@@ -795,8 +815,14 @@ public sealed partial class StorageGenerator
 
          var mods = current.IsStatic
             ? "static "
-            : current.IsReadOnly && current.TypeKind == TypeKind.Struct
-               ? "readonly "
+            : current.TypeKind == TypeKind.Struct
+               ? (current.IsReadOnly, current.IsRefLikeType) switch
+               {
+                  (true, true) => "readonly ref ",
+                  (true, false) => "readonly ",
+                  (false, true) => "ref ",
+                  _ => string.Empty
+               }
                : string.Empty;
 
          stack.Add(new ContainingTypeSpec(
@@ -827,22 +853,36 @@ public sealed partial class StorageGenerator
    private static string BuildHintName(string? ns, SequenceArray<ContainingTypeSpec> containing, string typeName)
    {
       var parts = new List<string>();
+      var rawIdentity = new StringBuilder(64);
 
       if (ns is { Length: > 0 })
       {
          parts.Add(SanitizeHintSegment(ns));
+         rawIdentity.Append(ns);
       }
+
+      rawIdentity.Append('|');
 
       for (var i = 0; i < containing.Length; i++)
       {
-         parts.Add(SanitizeHintSegment(containing[i].TypeDeclarationName));
+         var rawParent = containing[i].TypeDeclarationName.TrimStart('@');
+         parts.Add(SanitizeHintSegment(rawParent));
+
+         if (i > 0)
+         {
+            rawIdentity.Append('+');
+         }
+
+         rawIdentity.Append(rawParent);
       }
 
+      rawIdentity.Append('+');
+      rawIdentity.Append(typeName);
       parts.Add(SanitizeHintSegment(typeName));
 
-      var fullRaw = string.Join(".", parts);
-      var hash = ComputeFnv1a32Hex(fullRaw);
-      return $"{fullRaw}_{hash}.StorageCatalog.g.cs";
+      var fullSanitized = string.Join(".", parts);
+      var hash = ComputeFnv1a32Hex(rawIdentity.ToString());
+      return $"{fullSanitized}_{hash}.StorageCatalog.g.cs";
    }
 
    private static string SanitizeHintSegment(string value)

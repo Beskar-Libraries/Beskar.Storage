@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace Beskar.Storage.PostgreSql;
 
 /// <summary>
@@ -15,7 +17,7 @@ public static class PostgreSqlBlobSchema
 
       if (identifier.Length > MaxIdentifierLength)
       {
-         throw new ArgumentException($"SQL identifier must not exceed {MaxIdentifierLength} characters.", paramName);
+         throw new ArgumentException($"SQL identifier must not exceed {MaxIdentifierLength.ToString(CultureInfo.InvariantCulture)} characters.", paramName);
       }
 
       if (identifier[0] is not ((>= 'a' and <= 'z') or '_'))
@@ -48,15 +50,15 @@ public static class PostgreSqlBlobSchema
       var createSchemaSql = string.Equals(schema, "public", StringComparison.Ordinal)
          ? string.Empty
          : $"""
-           DO $$
-           BEGIN
-              IF NOT EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = '{schema}') THEN
-                 EXECUTE 'CREATE SCHEMA "{schema}"';
-              END IF;
-           EXCEPTION WHEN insufficient_privilege THEN
-              NULL;
-           END $$;
-           """;
+         DO $$
+         BEGIN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = '{schema}') THEN
+               EXECUTE 'CREATE SCHEMA "{schema}"';
+            END IF;
+         EXCEPTION WHEN insufficient_privilege THEN
+            NULL;
+         END $$;
+         """;
 
       return $"""
          {createSchemaSql}

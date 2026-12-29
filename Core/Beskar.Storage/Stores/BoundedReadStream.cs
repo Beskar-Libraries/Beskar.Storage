@@ -24,7 +24,7 @@ public sealed class BoundedReadStream : Stream
    }
 
    /// <inheritdoc />
-   public override bool CanRead => true;
+   public override bool CanRead => !_disposed;
 
    /// <inheritdoc />
    public override bool CanSeek => false;
@@ -44,7 +44,10 @@ public sealed class BoundedReadStream : Stream
 
    /// <inheritdoc />
    public override int Read(byte[] buffer, int offset, int count)
-      => Read(buffer.AsSpan(offset, count));
+   {
+      ValidateBufferArguments(buffer, offset, count);
+      return Read(buffer.AsSpan(offset, count));
+   }
 
    /// <inheritdoc />
    public override int Read(Span<byte> buffer)
@@ -80,7 +83,10 @@ public sealed class BoundedReadStream : Stream
 
    /// <inheritdoc />
    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-      => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+   {
+      ValidateBufferArguments(buffer, offset, count);
+      return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+   }
 
    /// <inheritdoc />
    public override void Flush()

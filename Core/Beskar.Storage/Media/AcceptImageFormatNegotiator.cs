@@ -72,11 +72,11 @@ public static class AcceptImageFormatNegotiator
 
       while (!remaining.IsEmpty)
       {
-         var comma = remaining.IndexOf(',');
+         var comma = FindUnquotedComma(remaining);
          var segment = comma >= 0 ? remaining[..comma].Trim() : remaining.Trim();
          remaining = comma >= 0 ? remaining[(comma + 1)..] : [];
 
-         var semi = segment.IndexOf(';');
+         var semi = FindUnquotedSemicolon(segment);
          var typePart = semi >= 0 ? segment[..semi].Trim() : segment;
 
          if (!typePart.Equals(mediaType, StringComparison.OrdinalIgnoreCase))
@@ -92,7 +92,7 @@ public static class AcceptImageFormatNegotiator
 
             while (!paramsSpan.IsEmpty)
             {
-               var nextSemi = paramsSpan.IndexOf(';');
+               var nextSemi = FindUnquotedSemicolon(paramsSpan);
                var param = nextSemi >= 0 ? paramsSpan[..nextSemi].Trim() : paramsSpan.Trim();
                paramsSpan = nextSemi >= 0 ? paramsSpan[(nextSemi + 1)..] : [];
 
@@ -120,5 +120,48 @@ public static class AcceptImageFormatNegotiator
       }
 
       return best;
+   }
+
+   private static int FindUnquotedComma(ReadOnlySpan<char> span)
+      => FindUnquotedDelimiter(span, ',');
+
+   private static int FindUnquotedSemicolon(ReadOnlySpan<char> span)
+      => FindUnquotedDelimiter(span, ';');
+
+   private static int FindUnquotedDelimiter(ReadOnlySpan<char> span, char delimiter)
+   {
+      var inQuotes = false;
+
+      for (var i = 0; i < span.Length; i++)
+      {
+         var ch = span[i];
+
+         if (inQuotes)
+         {
+            if (ch == '\\' && i + 1 < span.Length)
+            {
+               i++;
+               continue;
+            }
+
+            if (ch == '"')
+            {
+               inQuotes = false;
+            }
+
+            continue;
+         }
+
+         if (ch == '"')
+         {
+            inQuotes = true;
+         }
+         else if (ch == delimiter)
+         {
+            return i;
+         }
+      }
+
+      return -1;
    }
 }

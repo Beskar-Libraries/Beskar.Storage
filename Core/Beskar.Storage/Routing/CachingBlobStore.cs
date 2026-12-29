@@ -28,7 +28,8 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
    private readonly CachingBlobStoreOptions _options;
    private readonly TimeProvider _timeProvider;
    private readonly KeyedAsyncLockTable _inFlight = new(256);
-   private bool _disposed;
+   private long _invalidationGeneration;
+   private int _disposed;
 
    /// <summary>Initializes a new <see cref="CachingBlobStore"/>.</summary>
    public CachingBlobStore(IBlobStore origin, IBlobStore cache, CachingBlobStoreOptions options)
@@ -41,7 +42,7 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
       _cache = cache;
       _options = options;
       _timeProvider = options.TimeProvider ?? TimeProvider.System;
-      Name = StoreName.Parse(options.Name).Value;
+      Name = StoreName.Parse(options.Name, CultureInfo.InvariantCulture).Value;
    }
 
    /// <inheritdoc />
@@ -51,7 +52,7 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
    public string ProviderKind => $"cached-{_origin.ProviderKind}";
 
    /// <inheritdoc />
-   public StorageCapability Capabilities => _origin.Capabilities;
+   public StorageCapability Capabilities => _origin.Capabilities & ~StorageCapability.MultipartUpload;
 
    /// <inheritdoc />
    public async ValueTask<Result<BlobMetadata, StorageError>> PutAsync(
@@ -60,7 +61,7 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
       BlobPutOptions? options = null,
       CancellationToken ct = default)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
       using (await _inFlight.AcquireAsync(key.Value, ct).ConfigureAwait(false))
       {
@@ -83,7 +84,7 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
       BlobPutOptions? options = null,
       CancellationToken ct = default)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
       using (await _inFlight.AcquireAsync(key.Value, ct).ConfigureAwait(false))
       {
@@ -93,13 +94,7 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
          {
             if (content.Length <= _options.MaxCacheableBlobBytes)
             {
-               var cacheOpts = BuildCachePutOptions(result.Success);
-               var cachePut = await _cache.PutAsync(key, content, cacheOpts, CancellationToken.None).ConfigureAwait(false);
-
-               if (cachePut.Failed)
-               {
-                  await InvalidateCacheSafeAsync(key).ConfigureAwait(false);
-               }
+               await PutCacheSafeAsync(key, content, result.Success).ConfigureAwait(false);
             }
             else
             {
@@ -119,7 +114,7 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
       BlobReadOptions? options = null,
       CancellationToken ct = default)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
       var opts = options ?? BlobReadOptions.Default;
 
@@ -142,11 +137,20 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
             return recheckHit.Value;
          }
 
+         var genBefore = Volatile.Read(ref _invalidationGeneration);
          var originMeta = await _origin.GetMetadataAsync(key, ct).ConfigureAwait(false);
 
          if (originMeta.Failed)
          {
             return new(originMeta.Error);
+         }
+
+         var normalizedOriginMeta = originMeta.Success with { StoreName = Name };
+         var preConditional = EvaluateConditionals(normalizedOriginMeta, opts);
+
+         if (preConditional is not null)
+         {
+            return preConditional.Value;
          }
 
          if (originMeta.Success.ContentLength <= _options.MaxCacheableBlobBytes)
@@ -159,7 +163,7 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
             }
 
             byte[]? payload = null;
-            var fetchedMeta = originMeta.Success with { StoreName = Name };
+            var fetchedMeta = normalizedOriginMeta;
 
             await using (var handle = fullRead.Success)
             {
@@ -169,12 +173,9 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
 
             if (payload is not null)
             {
-               var cacheOpts = BuildCachePutOptions(fetchedMeta);
-               var cachePut = await _cache.PutAsync(key, payload, cacheOpts, CancellationToken.None).ConfigureAwait(false);
-
-               if (cachePut.Failed)
+               if (Volatile.Read(ref _invalidationGeneration) == genBefore)
                {
-                  await InvalidateCacheSafeAsync(key).ConfigureAwait(false);
+                  await PutCacheSafeAsync(key, payload, fetchedMeta).ConfigureAwait(false);
                }
 
                return ServeFromBuffer(fetchedMeta, payload, opts);
@@ -189,17 +190,22 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
    /// <inheritdoc />
    public async ValueTask<Result<BlobMetadata, StorageError>> GetMetadataAsync(BlobKey key, CancellationToken ct = default)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
       var cached = await _cache.GetMetadataAsync(key, ct).ConfigureAwait(false);
 
       if (cached.HasValue)
       {
-         var restored = RestoreOriginMetadata(cached.Success);
+         var now = _timeProvider.GetUtcNow();
 
-         if (restored.ExpiresAtUtc is null || restored.ExpiresAtUtc.Value > _timeProvider.GetUtcNow())
+         if (cached.Success.ExpiresAtUtc is null || cached.Success.ExpiresAtUtc.Value > now)
          {
-            return new(restored);
+            var restored = RestoreOriginMetadata(cached.Success);
+
+            if (restored.ExpiresAtUtc is null || restored.ExpiresAtUtc.Value > now)
+            {
+               return new(restored);
+            }
          }
       }
 
@@ -210,14 +216,14 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
    /// <inheritdoc />
    public ValueTask<Result<bool, StorageError>> ExistsAsync(BlobKey key, CancellationToken ct = default)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
       return _origin.ExistsAsync(key, ct);
    }
 
    /// <inheritdoc />
    public async ValueTask<int> SweepExpiredAsync(CancellationToken ct = default)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
       var removed = 0;
 
@@ -237,7 +243,7 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
    /// <inheritdoc />
    public async ValueTask<Result<bool, StorageError>> DeleteAsync(BlobKey key, string? ifMatchETag = null, CancellationToken ct = default)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
       using (await _inFlight.AcquireAsync(key.Value, ct).ConfigureAwait(false))
       {
@@ -255,12 +261,17 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
    /// <inheritdoc />
    public async ValueTask<Result<int, StorageError>> DeleteByPrefixAsync(string prefix, CancellationToken ct = default)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+      Interlocked.Increment(ref _invalidationGeneration);
 
-      var result = await _origin.DeleteByPrefixAsync(prefix, ct).ConfigureAwait(false);
-
-      if (result.IsSuccess)
+      try
       {
+         return await _origin.DeleteByPrefixAsync(prefix, ct).ConfigureAwait(false);
+      }
+      finally
+      {
+         Interlocked.Increment(ref _invalidationGeneration);
+
          try
          {
             await _cache.DeleteByPrefixAsync(prefix, CancellationToken.None).ConfigureAwait(false);
@@ -270,14 +281,12 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
             // ignored
          }
       }
-
-      return result;
    }
 
    /// <inheritdoc />
    public ValueTask<Result<BlobListPage, StorageError>> ListAsync(BlobListOptions? options = null, CancellationToken ct = default)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
       return _origin.ListAsync(options, ct);
    }
 
@@ -288,7 +297,7 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
       bool overwrite = true,
       CancellationToken ct = default)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
       using (await _inFlight.AcquireAsync(destinationKey.Value, ct).ConfigureAwait(false))
       {
@@ -309,26 +318,25 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
       PresignedUrlRequest request,
       CancellationToken ct = default)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
       return _origin.CreatePresignedUrlAsync(request, ct);
    }
 
    /// <inheritdoc />
    public ValueTask<BlobStoreHealth> CheckHealthAsync(CancellationToken ct = default)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
       return _origin.CheckHealthAsync(ct);
    }
 
    /// <inheritdoc />
    public void Dispose()
    {
-      if (_disposed)
+      if (Interlocked.Exchange(ref _disposed, 1) != 0)
       {
          return;
       }
 
-      _disposed = true;
       _inFlight.Dispose();
    }
 
@@ -344,9 +352,16 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
          return null;
       }
 
+      var now = _timeProvider.GetUtcNow();
+
+      if (cachedMetaRes.Success.ExpiresAtUtc is not null && cachedMetaRes.Success.ExpiresAtUtc.Value <= now)
+      {
+         return null;
+      }
+
       var restoredMeta = RestoreOriginMetadata(cachedMetaRes.Success);
 
-      if (restoredMeta.ExpiresAtUtc is not null && restoredMeta.ExpiresAtUtc.Value <= _timeProvider.GetUtcNow())
+      if (restoredMeta.ExpiresAtUtc is not null && restoredMeta.ExpiresAtUtc.Value <= now)
       {
          return null;
       }
@@ -363,6 +378,7 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
          RangeStart = opts.RangeStart,
          RangeLength = opts.RangeLength,
          SuffixLength = opts.SuffixLength,
+         IfMatchETag = cachedMetaRes.Success.ETag,
          ActorId = opts.ActorId
       };
 
@@ -371,6 +387,13 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
       if (cachedRead.HasValue)
       {
          var finalMeta = RestoreOriginMetadata(cachedRead.Success.Metadata);
+
+         if (finalMeta.ExpiresAtUtc is not null && finalMeta.ExpiresAtUtc.Value <= _timeProvider.GetUtcNow())
+         {
+            await cachedRead.Success.DisposeAsync().ConfigureAwait(false);
+            return null;
+         }
+
          return new Result<BlobReadResult, StorageError>(RewriteStoreName(cachedRead.Success, finalMeta));
       }
 
@@ -419,6 +442,25 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
       return null;
    }
 
+   private async ValueTask PutCacheSafeAsync(BlobKey key, ReadOnlyMemory<byte> payload, BlobMetadata originMeta)
+   {
+      try
+      {
+         var cacheOpts = BuildCachePutOptions(originMeta);
+         var cachePut = await _cache.PutAsync(key, payload, cacheOpts, CancellationToken.None).ConfigureAwait(false);
+
+         if (cachePut.Failed)
+         {
+            await InvalidateCacheSafeAsync(key).ConfigureAwait(false);
+         }
+      }
+      catch
+      {
+         // ignored
+         await InvalidateCacheSafeAsync(key).ConfigureAwait(false);
+      }
+   }
+
    private async ValueTask InvalidateCacheSafeAsync(BlobKey key)
    {
       try
@@ -437,6 +479,11 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
 
       foreach (var pair in meta.CustomMetadata)
       {
+         if (IsReservedEnvelopeKey(pair.Key))
+         {
+            continue;
+         }
+
          custom[pair.Key] = pair.Value;
       }
 
@@ -480,6 +527,8 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
 
       var cleaned = new Dictionary<string, string>(cached.CustomMetadata.Count, StringComparer.Ordinal);
 
+      var hasValidOriginExpires = false;
+
       foreach (var pair in cached.CustomMetadata)
       {
          if (string.Equals(pair.Key, OriginETagMetaKey, StringComparison.Ordinal))
@@ -487,19 +536,22 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
             etag = pair.Value;
          }
          else if (string.Equals(pair.Key, OriginCreatedTicksMetaKey, StringComparison.Ordinal)
-            && long.TryParse(pair.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var ctTicks))
+            && TryParseUtcTicks(pair.Value, out var ctTicks))
          {
             created = new DateTimeOffset(ctTicks, TimeSpan.Zero);
          }
          else if (string.Equals(pair.Key, OriginModifiedTicksMetaKey, StringComparison.Ordinal)
-            && long.TryParse(pair.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var modTicks))
+            && TryParseUtcTicks(pair.Value, out var modTicks))
          {
             modified = new DateTimeOffset(modTicks, TimeSpan.Zero);
          }
-         else if (string.Equals(pair.Key, OriginExpiresTicksMetaKey, StringComparison.Ordinal)
-            && long.TryParse(pair.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var expTicks))
+         else if (string.Equals(pair.Key, OriginExpiresTicksMetaKey, StringComparison.Ordinal))
          {
-            expires = new DateTimeOffset(expTicks, TimeSpan.Zero);
+            if (TryParseUtcTicks(pair.Value, out var expTicks))
+            {
+               expires = new DateTimeOffset(expTicks, TimeSpan.Zero);
+               hasValidOriginExpires = true;
+            }
          }
          else
          {
@@ -507,7 +559,7 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
          }
       }
 
-      if (!cached.CustomMetadata.ContainsKey(OriginExpiresTicksMetaKey))
+      if (!hasValidOriginExpires)
       {
          expires = null;
       }
@@ -524,6 +576,17 @@ public sealed class CachingBlobStore : IBlobStore, ISweepableBlobStore, IDisposa
             : new ReadOnlyDictionary<string, string>(cleaned)
       };
    }
+
+   private static bool IsReservedEnvelopeKey(string key)
+      => string.Equals(key, OriginETagMetaKey, StringComparison.Ordinal)
+         || string.Equals(key, OriginCreatedTicksMetaKey, StringComparison.Ordinal)
+         || string.Equals(key, OriginModifiedTicksMetaKey, StringComparison.Ordinal)
+         || string.Equals(key, OriginExpiresTicksMetaKey, StringComparison.Ordinal);
+
+   private static bool TryParseUtcTicks(string raw, out long ticks)
+      => long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out ticks)
+         && ticks >= DateTimeOffset.MinValue.UtcTicks
+         && ticks <= DateTimeOffset.MaxValue.UtcTicks;
 
    private static BlobReadResult RewriteStoreName(BlobReadResult result, BlobMetadata metadata)
    {

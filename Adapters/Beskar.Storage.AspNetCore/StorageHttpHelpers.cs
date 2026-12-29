@@ -45,7 +45,9 @@ internal static class StorageHttpHelpers
       string? storeName,
       bool isHead,
       string? overrideDisposition,
-      CancellationToken ct)
+      CancellationToken ct,
+      bool isPrivateResponse = false,
+      bool isExpiringSigned = false)
    {
       if (key.IsEmpty)
       {
@@ -73,7 +75,7 @@ internal static class StorageHttpHelpers
             return;
          }
 
-         WriteHeadMetadataResponse(ctx, metaRes.Success, overrideDisposition);
+         WriteHeadMetadataResponse(ctx, metaRes.Success, overrideDisposition, isPrivateResponse, isExpiringSigned);
          return;
       }
 
@@ -89,10 +91,27 @@ internal static class StorageHttpHelpers
             return;
          }
 
+         var condStatus = EvaluateHeadConditionals(ctx, metaRes.Success);
+
+         if (condStatus == StatusCodes.Status412PreconditionFailed)
+         {
+            await WriteErrorJsonAsync(ctx, StorageError.PreconditionFailed("Conditional request precondition failed.", storeName, key.Value), ct).ConfigureAwait(false);
+            return;
+         }
+
+         if (condStatus == StatusCodes.Status304NotModified)
+         {
+            ApplyBlobResponseHeaders(ctx.Response, metaRes.Success, overrideDisposition, isPrivateResponse, isExpiringSigned);
+            ctx.Response.StatusCode = StatusCodes.Status304NotModified;
+            return;
+         }
+
          ctx.Response.Headers["Content-Range"] = $"bytes */{metaRes.Success.ContentLength.ToString(CultureInfo.InvariantCulture)}";
          await WriteErrorJsonAsync(ctx, StorageError.InvalidRange("Malformed Range header.", storeName, key.Value), ct).ConfigureAwait(false);
          return;
       }
+
+      string? ifRangeBoundETag = null;
 
       if ((rangeStart is not null || suffixLength is not null)
          && ctx.Request.Headers.TryGetValue("If-Range", out var ifRangeVal)
@@ -112,10 +131,22 @@ internal static class StorageHttpHelpers
             rangeLength = null;
             suffixLength = null;
          }
+         else if (!ctx.Request.Headers.TryGetValue("If-Match", out var existingIm) || string.IsNullOrWhiteSpace(existingIm))
+         {
+            ifRangeBoundETag = metaRes.Success.ETag;
+         }
       }
 
-      var readOpts = BuildReadOptions(ctx, rangeStart, rangeLength, suffixLength);
+      var readOpts = BuildReadOptions(ctx, rangeStart, rangeLength, suffixLength, ifRangeBoundETag);
       var readRes = await router.OpenReadAsync(key, readOpts, storeName, ct).ConfigureAwait(false);
+
+      if (readRes.Failed
+         && readRes.Error.Code == StorageErrorCode.PreconditionFailed
+         && ifRangeBoundETag is not null)
+      {
+         readOpts = BuildReadOptions(ctx, rangeStart: null, rangeLength: null, suffixLength: null, ifRangeBoundETag: null);
+         readRes = await router.OpenReadAsync(key, readOpts, storeName, ct).ConfigureAwait(false);
+      }
 
       if (readRes.Failed)
       {
@@ -133,7 +164,7 @@ internal static class StorageHttpHelpers
          return;
       }
 
-      await WriteBlobReadResultAsync(ctx, readRes.Success, isHead: false, overrideDisposition, ct).ConfigureAwait(false);
+      await WriteBlobReadResultAsync(ctx, readRes.Success, isHead: false, overrideDisposition, ct, isPrivateResponse, isExpiringSigned).ConfigureAwait(false);
    }
 
    public static async Task StreamBlobFromStoreAsync(
@@ -142,7 +173,9 @@ internal static class StorageHttpHelpers
       BlobKey key,
       bool isHead,
       string? overrideDisposition,
-      CancellationToken ct)
+      CancellationToken ct,
+      bool isPrivateResponse = false,
+      bool isExpiringSigned = false)
    {
       if (key.IsEmpty)
       {
@@ -170,7 +203,7 @@ internal static class StorageHttpHelpers
             return;
          }
 
-         WriteHeadMetadataResponse(ctx, metaRes.Success, overrideDisposition);
+         WriteHeadMetadataResponse(ctx, metaRes.Success, overrideDisposition, isPrivateResponse, isExpiringSigned);
          return;
       }
 
@@ -186,10 +219,27 @@ internal static class StorageHttpHelpers
             return;
          }
 
+         var condStatus = EvaluateHeadConditionals(ctx, metaRes.Success);
+
+         if (condStatus == StatusCodes.Status412PreconditionFailed)
+         {
+            await WriteErrorJsonAsync(ctx, StorageError.PreconditionFailed("Conditional request precondition failed.", store.Name, key.Value), ct).ConfigureAwait(false);
+            return;
+         }
+
+         if (condStatus == StatusCodes.Status304NotModified)
+         {
+            ApplyBlobResponseHeaders(ctx.Response, metaRes.Success, overrideDisposition, isPrivateResponse, isExpiringSigned);
+            ctx.Response.StatusCode = StatusCodes.Status304NotModified;
+            return;
+         }
+
          ctx.Response.Headers["Content-Range"] = $"bytes */{metaRes.Success.ContentLength.ToString(CultureInfo.InvariantCulture)}";
          await WriteErrorJsonAsync(ctx, StorageError.InvalidRange("Malformed Range header.", store.Name, key.Value), ct).ConfigureAwait(false);
          return;
       }
+
+      string? ifRangeBoundETag = null;
 
       if ((rangeStart is not null || suffixLength is not null)
          && ctx.Request.Headers.TryGetValue("If-Range", out var ifRangeVal)
@@ -209,10 +259,22 @@ internal static class StorageHttpHelpers
             rangeLength = null;
             suffixLength = null;
          }
+         else if (!ctx.Request.Headers.TryGetValue("If-Match", out var existingIm) || string.IsNullOrWhiteSpace(existingIm))
+         {
+            ifRangeBoundETag = metaRes.Success.ETag;
+         }
       }
 
-      var readOpts = BuildReadOptions(ctx, rangeStart, rangeLength, suffixLength);
+      var readOpts = BuildReadOptions(ctx, rangeStart, rangeLength, suffixLength, ifRangeBoundETag);
       var readRes = await store.OpenReadAsync(key, readOpts, ct).ConfigureAwait(false);
+
+      if (readRes.Failed
+         && readRes.Error.Code == StorageErrorCode.PreconditionFailed
+         && ifRangeBoundETag is not null)
+      {
+         readOpts = BuildReadOptions(ctx, rangeStart: null, rangeLength: null, suffixLength: null, ifRangeBoundETag: null);
+         readRes = await store.OpenReadAsync(key, readOpts, ct).ConfigureAwait(false);
+      }
 
       if (readRes.Failed)
       {
@@ -230,7 +292,7 @@ internal static class StorageHttpHelpers
          return;
       }
 
-      await WriteBlobReadResultAsync(ctx, readRes.Success, isHead: false, overrideDisposition, ct).ConfigureAwait(false);
+      await WriteBlobReadResultAsync(ctx, readRes.Success, isHead: false, overrideDisposition, ct, isPrivateResponse, isExpiringSigned).ConfigureAwait(false);
    }
 
    public static async Task WriteBlobReadResultAsync(
@@ -238,10 +300,12 @@ internal static class StorageHttpHelpers
       BlobReadResult readResult,
       bool isHead,
       string? overrideDisposition,
-      CancellationToken ct)
+      CancellationToken ct,
+      bool isPrivateResponse = false,
+      bool isExpiringSigned = false)
    {
       await using var handle = readResult;
-      ApplyBlobResponseHeaders(ctx.Response, handle.Metadata, overrideDisposition);
+      ApplyBlobResponseHeaders(ctx.Response, handle.Metadata, overrideDisposition, isPrivateResponse, isExpiringSigned);
 
       if (handle.NotModified)
       {
@@ -533,12 +597,10 @@ internal static class StorageHttpHelpers
 
          var diff = parsedEnd - parsedStart;
 
-         if (diff == long.MaxValue)
+         if (diff < long.MaxValue)
          {
-            return false;
+            length = diff + 1;
          }
-
-         length = diff + 1;
       }
 
       return true;
@@ -548,9 +610,14 @@ internal static class StorageHttpHelpers
    {
       var trimmed = ifRangeHeader.Trim();
 
-      if (trimmed.StartsWith('"') || trimmed.StartsWith("W/", StringComparison.Ordinal))
+      if (trimmed.StartsWith("W/", StringComparison.Ordinal))
       {
-         return StorageHeaderSanitizer.ETagMatches(trimmed, meta.ETag, strongComparison: true);
+         return false;
+      }
+
+      if (trimmed.StartsWith('"'))
+      {
+         return StorageHeaderSanitizer.ExactStrongETagEquals(trimmed, meta.ETag);
       }
 
       if (DateTimeOffset.TryParse(
@@ -565,10 +632,24 @@ internal static class StorageHttpHelpers
       return false;
    }
 
-   public static void ApplyBlobResponseHeaders(HttpResponse response, BlobMetadata meta, string? overrideDisposition = null)
+   public static void ApplyBlobResponseHeaders(
+      HttpResponse response,
+      BlobMetadata meta,
+      string? overrideDisposition = null,
+      bool isPrivateResponse = false,
+      bool isExpiringSigned = false)
    {
-      response.ContentType = meta.ContentType;
-      response.Headers.ETag = meta.ETag;
+      var safeContentType = StorageHeaderSanitizer.IsSafeOptionalContentType(meta.ContentType) && !string.IsNullOrEmpty(meta.ContentType)
+         ? meta.ContentType
+         : "application/octet-stream";
+
+      response.ContentType = safeContentType;
+
+      if (!string.IsNullOrEmpty(meta.ETag) && StorageHeaderSanitizer.IsSafeOptionalHeaderValue(meta.ETag))
+      {
+         response.Headers.ETag = meta.ETag;
+      }
+
       response.Headers["Accept-Ranges"] = "bytes";
       response.Headers["X-Content-Type-Options"] = "nosniff";
       response.Headers["Last-Modified"] = meta.LastModifiedUtc.UtcDateTime.ToString("R", CultureInfo.InvariantCulture);
@@ -580,12 +661,21 @@ internal static class StorageHttpHelpers
          response.Headers.ContentEncoding = encodingToken;
       }
 
-      if (!string.IsNullOrEmpty(meta.Sha256Hex))
+      if (!string.IsNullOrEmpty(meta.Sha256Hex) && StorageHeaderSanitizer.IsSafeOptionalHeaderValue(meta.Sha256Hex))
       {
          response.Headers["X-Beskar-Sha256"] = meta.Sha256Hex;
       }
 
-      if (!string.IsNullOrEmpty(meta.CacheControl) && StorageHeaderSanitizer.IsSafeOptionalHeaderValue(meta.CacheControl))
+      if (isExpiringSigned)
+      {
+         response.Headers.CacheControl = "private, no-store";
+      }
+      else if (isPrivateResponse)
+      {
+         response.Headers.CacheControl = SanitizePrivateCacheControl(meta.CacheControl);
+         response.Headers.Vary = "Authorization, X-Api-Key";
+      }
+      else if (!string.IsNullOrEmpty(meta.CacheControl) && StorageHeaderSanitizer.IsSafeOptionalHeaderValue(meta.CacheControl))
       {
          response.Headers.CacheControl = meta.CacheControl;
       }
@@ -597,13 +687,58 @@ internal static class StorageHttpHelpers
          response.Headers.ContentDisposition = disp;
       }
 
-      if (MagicMimeInspector.RequiresSandboxCsp(meta.ContentType))
+      if (MagicMimeInspector.RequiresSandboxCsp(safeContentType))
       {
          response.Headers["Content-Security-Policy"] = "default-src 'none'; sandbox";
       }
    }
 
-   private static void WriteHeadMetadataResponse(HttpContext ctx, BlobMetadata meta, string? overrideDisposition)
+   private static string SanitizePrivateCacheControl(string? rawCacheControl)
+   {
+      if (string.IsNullOrWhiteSpace(rawCacheControl) || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(rawCacheControl))
+      {
+         return "private, no-store";
+      }
+
+      var parts = rawCacheControl.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+      var filtered = new List<string>(parts.Length + 1);
+      var hasPrivate = false;
+
+      for (var i = 0; i < parts.Length; i++)
+      {
+         var token = parts[i];
+
+         if (string.Equals(token, "public", StringComparison.OrdinalIgnoreCase)
+            || token.StartsWith("s-maxage", StringComparison.OrdinalIgnoreCase))
+         {
+            continue;
+         }
+
+         if (string.Equals(token, "private", StringComparison.OrdinalIgnoreCase)
+            || token.StartsWith("private=", StringComparison.OrdinalIgnoreCase))
+         {
+            hasPrivate = true;
+         }
+
+         filtered.Add(token);
+      }
+
+      if (!hasPrivate)
+      {
+         filtered.Insert(0, "private");
+      }
+
+      return filtered.Count == 1 && string.Equals(filtered[0], "private", StringComparison.OrdinalIgnoreCase)
+         ? "private, no-store"
+         : string.Join(", ", filtered);
+   }
+
+   private static void WriteHeadMetadataResponse(
+      HttpContext ctx,
+      BlobMetadata meta,
+      string? overrideDisposition,
+      bool isPrivateResponse,
+      bool isExpiringSigned)
    {
       var headCond = EvaluateHeadConditionals(ctx, meta);
 
@@ -613,7 +748,7 @@ internal static class StorageHttpHelpers
          return;
       }
 
-      ApplyBlobResponseHeaders(ctx.Response, meta, overrideDisposition);
+      ApplyBlobResponseHeaders(ctx.Response, meta, overrideDisposition, isPrivateResponse, isExpiringSigned);
 
       if (headCond is not null)
       {
@@ -625,13 +760,18 @@ internal static class StorageHttpHelpers
       ctx.Response.StatusCode = StatusCodes.Status200OK;
    }
 
-   private static BlobReadOptions BuildReadOptions(HttpContext ctx, long? rangeStart, long? rangeLength, long? suffixLength)
+   private static BlobReadOptions BuildReadOptions(
+      HttpContext ctx,
+      long? rangeStart,
+      long? rangeLength,
+      long? suffixLength,
+      string? ifRangeBoundETag)
       => new()
       {
          RangeStart = rangeStart,
          RangeLength = rangeLength,
          SuffixLength = suffixLength,
-         IfMatchETag = ctx.Request.Headers.TryGetValue("If-Match", out var im) ? im.ToString() : null,
+         IfMatchETag = ifRangeBoundETag ?? (ctx.Request.Headers.TryGetValue("If-Match", out var im) ? im.ToString() : null),
          IfNoneMatchETag = ctx.Request.Headers.TryGetValue("If-None-Match", out var inm) ? inm.ToString() : null,
          IfModifiedSince = TryParseHttpDateHeader(ctx, "If-Modified-Since"),
          IfUnmodifiedSince = TryParseHttpDateHeader(ctx, "If-Unmodified-Since")

@@ -1,9 +1,11 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Data;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using Beskar.Memory.Owners;
 using Beskar.Memory.Results;
 using Beskar.Storage.Contracts.Enums;
@@ -30,6 +32,7 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
    private readonly TimeProvider _timeProvider;
    private readonly int _chunkSize;
    private readonly SemaphoreSlim _writeGate = new(1, 1);
+   private readonly ConcurrentDictionary<string, byte> _completingUploads = new(StringComparer.Ordinal);
    private readonly SqliteConnection? _inMemoryKeepAlive;
    private bool _disposed;
 
@@ -151,7 +154,7 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
 
       if (opts.VerifyMagicBytes)
       {
-         var mimeRes = _mimeInspector.Verify(peekable.PeekedSpan, key, opts.ContentType);
+         var mimeRes = MagicMimeInspector.VerifyForOptions(_mimeInspector, peekable.PeekedSpan, key, opts);
 
          if (mimeRes.Failed)
          {
@@ -650,6 +653,15 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
          await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
          var hasUpper = TryGetExclusivePrefixUpperBound(normalized, out var upperBound);
+         var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
+         int liveDeleted;
+
+         await using (var countLive = conn.CreateCommand())
+         {
+            countLive.Transaction = tx;
+            ConfigurePrefixWhereCommand(countLive, "SELECT COUNT(*) FROM beskar_blob_entries", normalized, hasUpper, upperBound, liveOnlyNowTicks: nowTicks);
+            liveDeleted = Convert.ToInt32(await countLive.ExecuteScalarAsync(ct).ConfigureAwait(false), CultureInfo.InvariantCulture);
+         }
 
          await using (var delChunks = conn.CreateCommand())
          {
@@ -658,17 +670,15 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
             await delChunks.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
          }
 
-         int deleted;
-
          await using (var delEntries = conn.CreateCommand())
          {
             delEntries.Transaction = tx;
             ConfigurePrefixWhereCommand(delEntries, "DELETE FROM beskar_blob_entries", normalized, hasUpper, upperBound);
-            deleted = await delEntries.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await delEntries.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
          }
 
          await tx.CommitAsync(ct).ConfigureAwait(false);
-         return new(deleted);
+         return new(liveDeleted);
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
@@ -754,7 +764,7 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
                {
                   var folderPrefix = string.Concat(prefix, remainder[..(delimIdx + delimiter.Length)]);
 
-                  if (cursor is not null && string.CompareOrdinal(folderPrefix, cursor) <= 0)
+                  if (cursor is not null && CompareUtf8Ordinal(folderPrefix, cursor) <= 0)
                   {
                      continue;
                   }
@@ -775,7 +785,7 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
                }
             }
 
-            if (cursor is not null && string.CompareOrdinal(keyText, cursor) <= 0)
+            if (cursor is not null && CompareUtf8Ordinal(keyText, cursor) <= 0)
             {
                continue;
             }
@@ -991,11 +1001,16 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
          return new(StorageError.InvalidArgument(tagError ?? "Invalid tags.", Name, key.Value));
       }
 
+      if (!SqliteMetadataCodec.TryEncodeStringList(opts.AllowedMimeTypes, out var allowedMimeBytes, out var mimeListError))
+      {
+         return new(StorageError.InvalidArgument(mimeListError ?? "Invalid AllowedMimeTypes.", Name, key.Value));
+      }
+
       var uploadId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
       var now = _timeProvider.GetUtcNow();
       var expires = now.AddHours(24);
-      var contentType = opts.ContentType ?? MagicMimeInspector.GetMimeTypeForExtension(key.AsSpan());
-      var allowedMimeBytes = SqliteMetadataCodec.EncodeStringList(opts.AllowedMimeTypes);
+      var storedContentType = opts.ContentType ?? string.Empty;
+      var sessionContentType = opts.ContentType ?? MagicMimeInspector.GetMimeTypeForExtension(key.AsSpan());
 
       await _writeGate.WaitAsync(ct).ConfigureAwait(false);
 
@@ -1014,7 +1029,7 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
 
          cmd.Parameters.AddWithValue("$id", uploadId);
          cmd.Parameters.AddWithValue("$key", key.Value);
-         cmd.Parameters.AddWithValue("$ct", contentType);
+         cmd.Parameters.AddWithValue("$ct", storedContentType);
          cmd.Parameters.AddWithValue("$cc", (object?)opts.CacheControl ?? DBNull.Value);
          cmd.Parameters.AddWithValue("$cd", (object?)opts.ContentDisposition ?? DBNull.Value);
          cmd.Parameters.AddWithValue("$ce", (int)opts.ContentEncoding);
@@ -1032,7 +1047,7 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
          cmd.Parameters.AddWithValue("$allowedMimes", allowedMimeBytes);
          await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
-         return new(new MultipartUploadSession(uploadId, Name, key, contentType, now, expires));
+         return new(new MultipartUploadSession(uploadId, Name, key, sessionContentType, now, expires));
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
@@ -1147,31 +1162,41 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
       try
       {
          await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
-         await using var check = conn.CreateCommand();
-         check.CommandText = "SELECT COUNT(*) FROM beskar_blob_multipart_sessions WHERE upload_id = $id AND blob_key = $key AND expires_utc_ticks > $now;";
-         check.Parameters.AddWithValue("$id", uploadId);
-         check.Parameters.AddWithValue("$key", key.Value);
-         check.Parameters.AddWithValue("$now", _timeProvider.GetUtcNow().UtcTicks);
+         await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
-         if (Convert.ToInt64(await check.ExecuteScalarAsync(ct).ConfigureAwait(false), CultureInfo.InvariantCulture) == 0)
+         await using (var check = conn.CreateCommand())
          {
-            return new(StorageError.NotFound($"Multipart upload '{uploadId}' was not found or has expired.", Name, key.Value));
+            check.Transaction = tx;
+            check.CommandText = "SELECT COUNT(*) FROM beskar_blob_multipart_sessions WHERE upload_id = $id AND blob_key = $key AND expires_utc_ticks > $now;";
+            check.Parameters.AddWithValue("$id", uploadId);
+            check.Parameters.AddWithValue("$key", key.Value);
+            check.Parameters.AddWithValue("$now", _timeProvider.GetUtcNow().UtcTicks);
+
+            if (Convert.ToInt64(await check.ExecuteScalarAsync(ct).ConfigureAwait(false), CultureInfo.InvariantCulture) == 0)
+            {
+               await tx.RollbackAsync(ct).ConfigureAwait(false);
+               return new(StorageError.NotFound($"Multipart upload '{uploadId}' was not found or has expired.", Name, key.Value));
+            }
          }
 
-         await using var upsert = conn.CreateCommand();
-         upsert.CommandText = """
-            INSERT INTO beskar_blob_multipart_parts (upload_id, part_number, etag, sha256_hex, data)
-            VALUES ($id, $num, $etag, $sha, $data)
-            ON CONFLICT(upload_id, part_number) DO UPDATE SET etag = excluded.etag, sha256_hex = excluded.sha256_hex, data = excluded.data;
-            """;
+         await using (var upsert = conn.CreateCommand())
+         {
+            upsert.Transaction = tx;
+            upsert.CommandText = """
+               INSERT INTO beskar_blob_multipart_parts (upload_id, part_number, etag, sha256_hex, data)
+               VALUES ($id, $num, $etag, $sha, $data)
+               ON CONFLICT(upload_id, part_number) DO UPDATE SET etag = excluded.etag, sha256_hex = excluded.sha256_hex, data = excluded.data;
+               """;
 
-         upsert.Parameters.AddWithValue("$id", uploadId);
-         upsert.Parameters.AddWithValue("$num", partNumber);
-         upsert.Parameters.AddWithValue("$etag", etag);
-         upsert.Parameters.AddWithValue("$sha", shaHex);
-         upsert.Parameters.AddWithValue("$data", bytes);
-         await upsert.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            upsert.Parameters.AddWithValue("$id", uploadId);
+            upsert.Parameters.AddWithValue("$num", partNumber);
+            upsert.Parameters.AddWithValue("$etag", etag);
+            upsert.Parameters.AddWithValue("$sha", shaHex);
+            upsert.Parameters.AddWithValue("$data", bytes);
+            await upsert.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+         }
 
+         await tx.CommitAsync(ct).ConfigureAwait(false);
          return new(new MultipartPartInfo(partNumber, etag, bytes.Length, shaHex));
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
@@ -1214,6 +1239,11 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
          {
             return new(StorageError.InvalidArgument("All multipart part descriptors must be non-null with part numbers between 1 and 10000.", Name, key.Value));
          }
+      }
+
+      if (!_completingUploads.TryAdd(uploadId, 0))
+      {
+         return new(StorageError.Conflict($"Multipart upload '{uploadId}' is already completing.", Name, key.Value));
       }
 
       string? contentType;
@@ -1262,11 +1292,12 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
                {
                   await sr.DisposeAsync().ConfigureAwait(false);
                   await conn.DisposeAsync().ConfigureAwait(false);
-                  await AbortMultipartUploadAsync(uploadId, key, ct).ConfigureAwait(false);
+                  await DeleteMultipartSessionCoreAsync(uploadId, key, ct).ConfigureAwait(false);
                   return new(StorageError.NotFound($"Multipart upload '{uploadId}' has expired.", Name, key.Value));
                }
 
-               contentType = sr.GetString(0);
+               var rawContentType = sr.GetString(0);
+               contentType = string.IsNullOrEmpty(rawContentType) ? null : rawContentType;
                cacheControl = sr.IsDBNull(1) ? null : sr.GetString(1);
                contentDisposition = sr.IsDBNull(2) ? null : sr.GetString(2);
                contentEncoding = (ContentCompression)sr.GetInt32(3);
@@ -1279,7 +1310,11 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
                ifMatchETag = sr.IsDBNull(11) ? null : sr.GetString(11);
                expectedSha256Hex = sr.IsDBNull(12) ? null : sr.GetString(12);
                sessionMaxBytes = sr.IsDBNull(13) ? null : sr.GetInt64(13);
-               allowedMimeTypes = SqliteMetadataCodec.DecodeStringList((byte[])sr.GetValue(14));
+
+               if (!SqliteMetadataCodec.TryDecodeStringList((byte[])sr.GetValue(14), out allowedMimeTypes))
+               {
+                  return new(StorageError.BackendUnavailable("Stored multipart session MIME allowlist is corrupt.", Name, key.Value));
+               }
             }
 
             var effectiveMaxBytes = Math.Min(sessionMaxBytes ?? _options.MaxBlobBytes, _options.MaxBlobBytes);
@@ -1380,13 +1415,14 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
 
          if (putRes.HasValue)
          {
-            await AbortMultipartUploadAsync(uploadId, key, CancellationToken.None).ConfigureAwait(false);
+            await DeleteMultipartSessionCoreAsync(uploadId, key, CancellationToken.None).ConfigureAwait(false);
          }
 
          return putRes;
       }
       finally
       {
+         _completingUploads.TryRemove(uploadId, out _);
          memAssembled?.Dispose();
 
          if (spillAssembled is not null)
@@ -1411,6 +1447,16 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
          return new(StorageError.InvalidKey("Blob key must not be empty."));
       }
 
+      if (_completingUploads.ContainsKey(uploadId))
+      {
+         return new(StorageError.Conflict($"Multipart upload '{uploadId}' is currently completing.", Name, key.Value));
+      }
+
+      return await DeleteMultipartSessionCoreAsync(uploadId, key, ct).ConfigureAwait(false);
+   }
+
+   private async ValueTask<VoidResult<StorageError>> DeleteMultipartSessionCoreAsync(string uploadId, BlobKey key, CancellationToken ct)
+   {
       await _writeGate.WaitAsync(ct).ConfigureAwait(false);
 
       try
@@ -1492,6 +1538,7 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
             delMp.CommandText = """
                DELETE FROM beskar_blob_multipart_parts WHERE upload_id IN (SELECT upload_id FROM beskar_blob_multipart_sessions WHERE expires_utc_ticks <= $now);
                DELETE FROM beskar_blob_multipart_sessions WHERE expires_utc_ticks <= $now;
+               DELETE FROM beskar_blob_multipart_parts WHERE upload_id NOT IN (SELECT upload_id FROM beskar_blob_multipart_sessions);
                """;
             delMp.Parameters.AddWithValue("$now", nowTicks);
             await delMp.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -1814,28 +1861,64 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
 
    private static void ConfigurePrefixWhereCommand(
       SqliteCommand cmd,
-      string deleteStatement,
+      string statement,
       string prefix,
       bool hasUpper,
-      string upperBound)
+      string upperBound,
+      long? liveOnlyNowTicks = null)
    {
+      var liveClause = liveOnlyNowTicks is not null
+         ? "(expires_utc_ticks IS NULL OR expires_utc_ticks > $now)"
+         : string.Empty;
+
+      if (liveOnlyNowTicks is not null)
+      {
+         cmd.Parameters.AddWithValue("$now", liveOnlyNowTicks.Value);
+      }
+
       if (prefix.Length == 0)
       {
-         cmd.CommandText = $"{deleteStatement};";
+         cmd.CommandText = liveClause.Length == 0 ? $"{statement};" : $"{statement} WHERE {liveClause};";
          return;
       }
 
+      var liveAnd = liveClause.Length == 0 ? string.Empty : $"{liveClause} AND ";
+
       if (hasUpper)
       {
-         cmd.CommandText = $"{deleteStatement} WHERE blob_key >= $prefix AND blob_key < $upper;";
+         cmd.CommandText = $"{statement} WHERE {liveAnd}blob_key >= $prefix AND blob_key < $upper;";
          cmd.Parameters.AddWithValue("$prefix", prefix);
          cmd.Parameters.AddWithValue("$upper", upperBound);
       }
       else
       {
-         cmd.CommandText = $"{deleteStatement} WHERE blob_key >= $prefix AND substr(blob_key, 1, $prefixLen) = $prefix;";
+         cmd.CommandText = $"{statement} WHERE {liveAnd}blob_key >= $prefix AND substr(blob_key, 1, $prefixLen) = $prefix;";
          cmd.Parameters.AddWithValue("$prefix", prefix);
          cmd.Parameters.AddWithValue("$prefixLen", CountUnicodeScalars(prefix));
+      }
+   }
+
+   private static int CompareUtf8Ordinal(string a, string b)
+   {
+      var enumA = a.EnumerateRunes();
+      var enumB = b.EnumerateRunes();
+
+      while (true)
+      {
+         var hasA = enumA.MoveNext();
+         var hasB = enumB.MoveNext();
+
+         if (!hasA || !hasB)
+         {
+            return hasA.CompareTo(hasB);
+         }
+
+         var cmp = enumA.Current.Value.CompareTo(enumB.Current.Value);
+
+         if (cmp != 0)
+         {
+            return cmp;
+         }
       }
    }
 

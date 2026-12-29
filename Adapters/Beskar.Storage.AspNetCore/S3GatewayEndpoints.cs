@@ -45,7 +45,7 @@ internal static class S3GatewayEndpoints
       var credentialEntries = BuildCredentialEntries(options);
       var lifetime = endpoints.ServiceProvider.GetService<IHostApplicationLifetime>();
 
-      lifetime?.ApplicationStopping.Register(() =>
+      lifetime?.ApplicationStopped.Register(() =>
       {
          for (var i = 0; i < credentialEntries.Length; i++)
          {
@@ -55,7 +55,7 @@ internal static class S3GatewayEndpoints
 
       endpoints.MapGet(string.IsNullOrEmpty(prefix) ? "/" : prefix, async ctx =>
       {
-         if (!TryAuthenticateBodyless(ctx, credentialEntries, options, out var cred, out var bodylessErrCode, out var bodylessErrStatus))
+         if (!TryAuthenticateBodyless(ctx, credentialEntries, options, out var cred, out _, out var bodylessErrCode, out var bodylessErrStatus))
          {
             await WriteS3ErrorAsync(ctx, bodylessErrStatus, bodylessErrCode, GetAuthErrorMessage(bodylessErrCode)).ConfigureAwait(false);
             return;
@@ -89,7 +89,7 @@ internal static class S3GatewayEndpoints
 
          if (HttpMethods.IsHead(ctx.Request.Method))
          {
-            if (!TryAuthenticateBodyless(ctx, credentialEntries, options, out var headCred, out _, out var headErrStatus))
+            if (!TryAuthenticateBodyless(ctx, credentialEntries, options, out var headCred, out _, out _, out var headErrStatus))
             {
                ctx.Response.StatusCode = headErrStatus;
                return;
@@ -134,13 +134,15 @@ internal static class S3GatewayEndpoints
                return;
             }
 
-            if (ctx.Request.ContentLength is not null && ctx.Request.ContentLength.Value > options.MaxRequestBodyBytes)
+            var maxDeleteBodyBytes = Math.Min(options.MaxRequestBodyBytes, 4L * 1024 * 1024);
+
+            if (ctx.Request.ContentLength is not null && ctx.Request.ContentLength.Value > maxDeleteBodyBytes)
             {
                await WriteS3ErrorAsync(ctx, StatusCodes.Status413PayloadTooLarge, "EntityTooLarge", "Request body exceeds S3 gateway maximum limit.").ConfigureAwait(false);
                return;
             }
 
-            var wireBytes = await TryReadBoundedBodyAsync(ctx.Request.Body, options.MaxRequestBodyBytes, ctx.RequestAborted).ConfigureAwait(false);
+            var wireBytes = await TryReadBoundedBodyAsync(ctx.Request.Body, maxDeleteBodyBytes, ctx.RequestAborted).ConfigureAwait(false);
 
             if (wireBytes is null)
             {
@@ -148,7 +150,7 @@ internal static class S3GatewayEndpoints
                return;
             }
 
-            var bodyOutcome = UnwrapAndVerifyBody(ctx, wireBytes, declaredSha, options.MaxRequestBodyBytes, postSigner, postVerified);
+            var bodyOutcome = UnwrapAndVerifyBody(ctx, wireBytes, declaredSha, maxDeleteBodyBytes, postSigner, postVerified);
 
             if (!bodyOutcome.IsSuccess)
             {
@@ -195,7 +197,7 @@ internal static class S3GatewayEndpoints
             return;
          }
 
-         if (!TryAuthenticateBodyless(ctx, credentialEntries, options, out var listCred, out var listErrCode, out var listErrStatus))
+         if (!TryAuthenticateBodyless(ctx, credentialEntries, options, out var listCred, out _, out var listErrCode, out var listErrStatus))
          {
             await WriteS3ErrorAsync(ctx, listErrStatus, listErrCode, GetAuthErrorMessage(listErrCode)).ConfigureAwait(false);
             return;
@@ -268,7 +270,7 @@ internal static class S3GatewayEndpoints
 
          if (method is "GET" or "HEAD")
          {
-            if (!TryAuthenticateBodyless(ctx, credentialEntries, options, out var readCred, out var readErrCode, out var readErrStatus))
+            if (!TryAuthenticateBodyless(ctx, credentialEntries, options, out var readCred, out _, out var readErrCode, out var readErrStatus))
             {
                if (method == "HEAD")
                {
@@ -370,6 +372,10 @@ internal static class S3GatewayEndpoints
             }
 
             var rangeHeader = ctx.Request.Headers.TryGetValue("Range", out var rh) ? rh.ToString() : null;
+            var callerIfMatch = ctx.Request.Headers.TryGetValue("If-Match", out var im) ? im.ToString() : null;
+            var callerIfNoneMatch = ctx.Request.Headers.TryGetValue("If-None-Match", out var inm) ? inm.ToString() : null;
+            var callerIfModifiedSince = StorageHttpHelpers.TryParseHttpDateHeader(ctx, "If-Modified-Since");
+            var callerIfUnmodifiedSince = StorageHttpHelpers.TryParseHttpDateHeader(ctx, "If-Unmodified-Since");
 
             if (!StorageHttpHelpers.TryParseSingleByteRange(rangeHeader, out var rangeStart, out var rangeLen, out var suffixLen))
             {
@@ -381,10 +387,27 @@ internal static class S3GatewayEndpoints
                   return;
                }
 
+               var condStatus = StorageHttpHelpers.EvaluateHeadConditionals(ctx, metaCheck.Success);
+
+               if (condStatus == StatusCodes.Status412PreconditionFailed)
+               {
+                  await WriteS3ErrorAsync(ctx, StatusCodes.Status412PreconditionFailed, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold.").ConfigureAwait(false);
+                  return;
+               }
+
+               if (condStatus == StatusCodes.Status304NotModified)
+               {
+                  WriteS3ObjectHeaders(ctx.Response, metaCheck.Success, dispOverride);
+                  ctx.Response.StatusCode = StatusCodes.Status304NotModified;
+                  return;
+               }
+
                ctx.Response.Headers["Content-Range"] = $"bytes */{metaCheck.Success.ContentLength.ToString(CultureInfo.InvariantCulture)}";
                await WriteS3ErrorAsync(ctx, StatusCodes.Status416RangeNotSatisfiable, "InvalidRange", "Requested range is invalid.").ConfigureAwait(false);
                return;
             }
+
+            string? ifRangeBoundETag = null;
 
             if ((rangeStart is not null || suffixLen is not null)
                && ctx.Request.Headers.TryGetValue("If-Range", out var ifRangeVal)
@@ -404,6 +427,10 @@ internal static class S3GatewayEndpoints
                   rangeLen = null;
                   suffixLen = null;
                }
+               else if (string.IsNullOrEmpty(callerIfMatch))
+               {
+                  ifRangeBoundETag = metaCheck.Success.ETag;
+               }
             }
 
             var readRes = await store.OpenReadAsync(blobKey, new BlobReadOptions
@@ -411,11 +438,24 @@ internal static class S3GatewayEndpoints
                RangeStart = rangeStart,
                RangeLength = rangeLen,
                SuffixLength = suffixLen,
-               IfMatchETag = ctx.Request.Headers.TryGetValue("If-Match", out var im) ? im.ToString() : null,
-               IfNoneMatchETag = ctx.Request.Headers.TryGetValue("If-None-Match", out var inm) ? inm.ToString() : null,
-               IfModifiedSince = StorageHttpHelpers.TryParseHttpDateHeader(ctx, "If-Modified-Since"),
-               IfUnmodifiedSince = StorageHttpHelpers.TryParseHttpDateHeader(ctx, "If-Unmodified-Since")
+               IfMatchETag = ifRangeBoundETag ?? callerIfMatch,
+               IfNoneMatchETag = callerIfNoneMatch,
+               IfModifiedSince = callerIfModifiedSince,
+               IfUnmodifiedSince = callerIfUnmodifiedSince
             }, ctx.RequestAborted).ConfigureAwait(false);
+
+            if (readRes.Failed
+               && readRes.Error.Code == StorageErrorCode.PreconditionFailed
+               && ifRangeBoundETag is not null)
+            {
+               readRes = await store.OpenReadAsync(blobKey, new BlobReadOptions
+               {
+                  IfMatchETag = callerIfMatch,
+                  IfNoneMatchETag = callerIfNoneMatch,
+                  IfModifiedSince = callerIfModifiedSince,
+                  IfUnmodifiedSince = callerIfUnmodifiedSince
+               }, ctx.RequestAborted).ConfigureAwait(false);
+            }
 
             if (readRes.Failed)
             {
@@ -455,7 +495,7 @@ internal static class S3GatewayEndpoints
 
          if (method == "DELETE")
          {
-            if (!TryAuthenticateBodyless(ctx, credentialEntries, options, out var delCred, out var delErrCode, out var delErrStatus))
+            if (!TryAuthenticateBodyless(ctx, credentialEntries, options, out var delCred, out _, out var delErrCode, out var delErrStatus))
             {
                await WriteS3ErrorAsync(ctx, delErrStatus, delErrCode, GetAuthErrorMessage(delErrCode)).ConfigureAwait(false);
                return;
@@ -565,13 +605,15 @@ internal static class S3GatewayEndpoints
                return;
             }
 
-            if (ctx.Request.ContentLength is not null && ctx.Request.ContentLength.Value > options.MaxRequestBodyBytes)
+            var maxPostControlBytes = Math.Min(options.MaxRequestBodyBytes, 4L * 1024 * 1024);
+
+            if (ctx.Request.ContentLength is not null && ctx.Request.ContentLength.Value > maxPostControlBytes)
             {
                await WriteS3ErrorAsync(ctx, StatusCodes.Status413PayloadTooLarge, "EntityTooLarge", "Request body exceeds S3 gateway maximum limit.").ConfigureAwait(false);
                return;
             }
 
-            var wireBytes = await TryReadBoundedBodyAsync(ctx.Request.Body, options.MaxRequestBodyBytes, ctx.RequestAborted).ConfigureAwait(false);
+            var wireBytes = await TryReadBoundedBodyAsync(ctx.Request.Body, maxPostControlBytes, ctx.RequestAborted).ConfigureAwait(false);
 
             if (wireBytes is null)
             {
@@ -579,7 +621,7 @@ internal static class S3GatewayEndpoints
                return;
             }
 
-            var bodyOutcome = UnwrapAndVerifyBody(ctx, wireBytes, declaredSha, options.MaxRequestBodyBytes, mpSigner, mpVerified);
+            var bodyOutcome = UnwrapAndVerifyBody(ctx, wireBytes, declaredSha, maxPostControlBytes, mpSigner, mpVerified);
 
             if (!bodyOutcome.IsSuccess)
             {
@@ -658,9 +700,17 @@ internal static class S3GatewayEndpoints
          {
             if (ctx.Request.Headers.TryGetValue("x-amz-copy-source", out var copySourceHeader))
             {
-               if (!TryAuthenticateBodyless(ctx, credentialEntries, options, out var copyCred, out var copyErrCode, out var copyErrStatus))
+               if (!TryAuthenticateBodyless(ctx, credentialEntries, options, out var copyCred, out var copyVerified, out var copyErrCode, out var copyErrStatus))
                {
                   await WriteS3ErrorAsync(ctx, copyErrStatus, copyErrCode, GetAuthErrorMessage(copyErrCode)).ConfigureAwait(false);
+                  return;
+               }
+
+               if (!copyVerified.IsHeaderSigned("x-amz-copy-source")
+                  || (ctx.Request.Headers.ContainsKey("x-amz-metadata-directive")
+                     && !copyVerified.IsHeaderSigned("x-amz-metadata-directive")))
+               {
+                  await WriteS3ErrorAsync(ctx, StatusCodes.Status403Forbidden, "AccessDenied", "Copy control headers must be signed.").ConfigureAwait(false);
                   return;
                }
 
@@ -875,14 +925,14 @@ internal static class S3GatewayEndpoints
             var writeMode = BlobWriteMode.Overwrite;
             string? ifMatch = null;
 
-            if (ctx.Request.Headers.TryGetValue("If-None-Match", out var inmPut) && inmPut.ToString().Trim() == "*")
-            {
-               writeMode = BlobWriteMode.CreateOnly;
-            }
-            else if (ctx.Request.Headers.TryGetValue("If-Match", out var imPut) && !string.IsNullOrWhiteSpace(imPut))
+            if (ctx.Request.Headers.TryGetValue("If-Match", out var imPut) && !string.IsNullOrWhiteSpace(imPut))
             {
                writeMode = BlobWriteMode.IfMatch;
                ifMatch = imPut.ToString();
+            }
+            else if (ctx.Request.Headers.TryGetValue("If-None-Match", out var inmPut) && inmPut.ToString().Trim() == "*")
+            {
+               writeMode = BlobWriteMode.CreateOnly;
             }
 
             var rawContentEncoding = ctx.Request.Headers.TryGetValue("Content-Encoding", out var ceHdr) ? ceHdr.ToString() : null;
@@ -899,7 +949,7 @@ internal static class S3GatewayEndpoints
                ContentEncoding = contentCompression,
                CustomMetadata = customMeta.Count > 0 ? customMeta : null,
                MaxBytes = options.MaxRequestBodyBytes,
-               VerifyMagicBytes = contentCompression == ContentCompression.None
+               VerifyMagicBytes = true
             }, ctx.RequestAborted).ConfigureAwait(false);
 
             if (putRes.Failed)
@@ -1028,23 +1078,25 @@ internal static class S3GatewayEndpoints
       (S3GatewayCredential Credential, AwsSigV4Signer Signer)[] entries,
       S3GatewayOptions options,
       [NotNullWhen(true)] out S3GatewayCredential? matchedCredential,
+      out AwsSigV4VerifiedRequest verifiedRequest,
       out string errorCode,
       out int errorStatus)
    {
       var declaredSha = ResolveDeclaredPayloadSha(ctx, hasBody: false);
 
-      if (!TryAuthenticate(ctx, entries, options, declaredSha, out matchedCredential, out _, out var verified))
+      if (!TryAuthenticate(ctx, entries, options, declaredSha, out matchedCredential, out _, out verifiedRequest))
       {
          errorCode = "SignatureDoesNotMatch";
          errorStatus = StatusCodes.Status403Forbidden;
          return false;
       }
 
-      if (!verified.IsPresignedQuery
+      if (!verifiedRequest.IsPresignedQuery
          && !string.Equals(declaredSha, AwsSigV4Signer.EmptyPayloadSha256Hex, StringComparison.OrdinalIgnoreCase)
          && !string.Equals(declaredSha, AwsSigV4Signer.UnsignedPayload, StringComparison.Ordinal))
       {
          matchedCredential = null;
+         verifiedRequest = default;
          errorCode = "XAmzContentSHA256Mismatch";
          errorStatus = StatusCodes.Status400BadRequest;
          return false;
@@ -1144,6 +1196,18 @@ internal static class S3GatewayEndpoints
 
       if (!verifiedRequest.IsPresignedQuery && AwsChunkedDecoder.IsStreamingPayloadMode(declaredSha))
       {
+         if (ctx.Request.Headers.ContainsKey("x-amz-decoded-content-length")
+            && !verifiedRequest.IsHeaderSigned("x-amz-decoded-content-length"))
+         {
+            return AwsChunkedDecodeResult.Fail(StatusCodes.Status403Forbidden, "AccessDenied", "Header 'x-amz-decoded-content-length' must be signed.");
+         }
+
+         if (ctx.Request.Headers.ContainsKey("x-amz-trailer")
+            && !verifiedRequest.IsHeaderSigned("x-amz-trailer"))
+         {
+            return AwsChunkedDecodeResult.Fail(StatusCodes.Status403Forbidden, "AccessDenied", "Header 'x-amz-trailer' must be signed.");
+         }
+
          long? decodedLength = null;
 
          if (ctx.Request.Headers.TryGetValue("x-amz-decoded-content-length", out var lenHeader) && !string.IsNullOrWhiteSpace(lenHeader))
@@ -1367,7 +1431,7 @@ internal static class S3GatewayEndpoints
 
    private static void WriteS3ObjectHeaders(HttpResponse response, BlobMetadata meta, string? overrideDisposition)
    {
-      StorageHttpHelpers.ApplyBlobResponseHeaders(response, meta, overrideDisposition);
+      StorageHttpHelpers.ApplyBlobResponseHeaders(response, meta, overrideDisposition, isPrivateResponse: true);
 
       foreach (var pair in meta.CustomMetadata)
       {
@@ -1541,26 +1605,46 @@ internal static class S3GatewayEndpoints
          using var sr = new StringReader(xml);
          using var reader = XmlReader.Create(sr, XmlSettings);
          string? leaf = null;
+         StringBuilder? leafText = null;
 
          while (reader.Read())
          {
             if (reader.NodeType == XmlNodeType.Element)
             {
                leaf = reader.IsEmptyElement ? null : reader.LocalName;
+
+               if (leaf is "Key" or "Quiet")
+               {
+                  leafText ??= new StringBuilder(64);
+                  leafText.Clear();
+               }
             }
             else if (reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA)
             {
-               if (leaf == "Key")
+               if (leaf is "Key" or "Quiet" && leafText is not null)
                {
-                  keys.Add(reader.Value);
-               }
-               else if (leaf == "Quiet")
-               {
-                  quiet = string.Equals(reader.Value.Trim(), "true", StringComparison.OrdinalIgnoreCase);
+                  leafText.Append(reader.Value);
                }
             }
             else if (reader.NodeType == XmlNodeType.EndElement)
             {
+               if (leaf is not null && leafText is not null)
+               {
+                  if (leaf == "Key")
+                  {
+                     if (keys.Count >= 1000)
+                     {
+                        return false;
+                     }
+
+                     keys.Add(leafText.ToString());
+                  }
+                  else if (leaf == "Quiet")
+                  {
+                     quiet = string.Equals(leafText.ToString().Trim(), "true", StringComparison.OrdinalIgnoreCase);
+                  }
+               }
+
                leaf = null;
             }
          }
@@ -1585,32 +1669,52 @@ internal static class S3GatewayEndpoints
          var partNumber = 0;
          string? etag = null;
          string? leaf = null;
+         StringBuilder? leafText = null;
 
          while (reader.Read())
          {
             if (reader.NodeType == XmlNodeType.Element)
             {
                leaf = reader.IsEmptyElement ? null : reader.LocalName;
+
+               if (leaf is "PartNumber" or "ETag")
+               {
+                  leafText ??= new StringBuilder(64);
+                  leafText.Clear();
+               }
             }
             else if (reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA)
             {
-               if (leaf == "PartNumber")
+               if (leaf is "PartNumber" or "ETag" && leafText is not null)
                {
-                  int.TryParse(reader.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out partNumber);
-               }
-               else if (leaf == "ETag")
-               {
-                  etag = reader.Value;
+                  leafText.Append(reader.Value);
                }
             }
             else if (reader.NodeType == XmlNodeType.EndElement)
             {
+               if (leaf is not null && leafText is not null)
+               {
+                  if (leaf == "PartNumber")
+                  {
+                     int.TryParse(leafText.ToString().Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out partNumber);
+                  }
+                  else if (leaf == "ETag")
+                  {
+                     etag = leafText.ToString();
+                  }
+               }
+
                leaf = null;
 
                if (reader.LocalName == "Part")
                {
                   if (partNumber > 0 && !string.IsNullOrEmpty(etag))
                   {
+                     if (parts.Count >= 10_000)
+                     {
+                        return false;
+                     }
+
                      parts.Add(new MultipartPartInfo(partNumber, etag, 0));
                   }
 

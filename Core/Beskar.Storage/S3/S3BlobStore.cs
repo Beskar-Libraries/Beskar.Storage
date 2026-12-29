@@ -40,7 +40,7 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
       ArgumentException.ThrowIfNullOrWhiteSpace(options.Bucket);
 
       _options = options;
-      Name = StoreName.Parse(options.Name).Value;
+      Name = StoreName.Parse(options.Name, CultureInfo.InvariantCulture).Value;
       _mimeInspector = options.MimeInspector ?? new MagicMimeInspector();
       _timeProvider = options.TimeProvider ?? TimeProvider.System;
       _signer = new AwsSigV4Signer(
@@ -109,9 +109,15 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
          return new(StorageError.InvalidArgument("MaxBytes must be greater than zero.", Name, key.Value));
       }
 
+      if (opts.WriteMode == BlobWriteMode.IfMatch && string.IsNullOrWhiteSpace(opts.IfMatchETag))
+      {
+         return new(StorageError.InvalidArgument("IfMatchETag must be provided when WriteMode is IfMatch.", Name, key.Value));
+      }
+
       if (!StorageHeaderSanitizer.IsSafeOptionalContentType(opts.ContentType)
          || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.CacheControl)
-         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.ContentDisposition))
+         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.ContentDisposition)
+         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.IfMatchETag))
       {
          return new(StorageError.InvalidArgument("HTTP headers must be valid and header-safe.", Name, key.Value));
       }
@@ -123,7 +129,7 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
 
       if (opts.VerifyMagicBytes)
       {
-         var mimeResult = _mimeInspector.Verify(peekable.PeekedSpan, key, opts.ContentType);
+         var mimeResult = MagicMimeInspector.VerifyForOptions(_mimeInspector, peekable.PeekedSpan, key, opts);
 
          if (mimeResult.Failed)
          {
@@ -197,9 +203,15 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
          return new(StorageError.InvalidArgument("MaxBytes must be greater than zero.", Name, key.Value));
       }
 
+      if (opts.WriteMode == BlobWriteMode.IfMatch && string.IsNullOrWhiteSpace(opts.IfMatchETag))
+      {
+         return new(StorageError.InvalidArgument("IfMatchETag must be provided when WriteMode is IfMatch.", Name, key.Value));
+      }
+
       if (!StorageHeaderSanitizer.IsSafeOptionalContentType(opts.ContentType)
          || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.CacheControl)
-         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.ContentDisposition))
+         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.ContentDisposition)
+         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.IfMatchETag))
       {
          return new(StorageError.InvalidArgument("HTTP headers must be valid and header-safe.", Name, key.Value));
       }
@@ -222,7 +234,7 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
 
       if (opts.VerifyMagicBytes)
       {
-         var mimeResult = _mimeInspector.Verify(headerSlice, key, opts.ContentType);
+         var mimeResult = MagicMimeInspector.VerifyForOptions(_mimeInspector, headerSlice, key, opts);
 
          if (mimeResult.Failed)
          {
@@ -255,7 +267,18 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
    {
       ObjectDisposedException.ThrowIf(_disposed, this);
 
+      if (key.IsEmpty)
+      {
+         return new(StorageError.InvalidKey("Blob key must not be empty.", Name));
+      }
+
       var opts = options ?? BlobReadOptions.Default;
+
+      if (!StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.IfMatchETag)
+         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.IfNoneMatchETag))
+      {
+         return new(StorageError.InvalidArgument("Conditional ETag headers must be header-safe.", Name, key.Value));
+      }
 
       if (opts.RangeStart is < 0 || opts.RangeLength is <= 0 || opts.SuffixLength is <= 0
          || (opts.SuffixLength is not null && (opts.RangeStart is not null || opts.RangeLength is not null)))
@@ -307,9 +330,11 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
                }
                else
                {
-                  var end = start > long.MaxValue - opts.RangeLength.Value
-                     ? long.MaxValue - 1
-                     : start + opts.RangeLength.Value - 1;
+                  var end = start == long.MaxValue
+                     ? long.MaxValue
+                     : start > long.MaxValue - opts.RangeLength.Value
+                        ? long.MaxValue
+                        : start + opts.RangeLength.Value - 1;
                   rangeHeader = $"bytes={start.ToString(CultureInfo.InvariantCulture)}-{end.ToString(CultureInfo.InvariantCulture)}";
                }
 
@@ -361,7 +386,12 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
          response?.Dispose();
          return new(StorageError.Timeout("S3 GET request timed out.", Name, key.Value, ex));
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (OperationCanceledException)
+      {
+         response?.Dispose();
+         throw;
+      }
+      catch (Exception ex)
       {
          response?.Dispose();
          return new(StorageError.BackendUnavailable("S3 GET request failed.", Name, key.Value, ex));
@@ -372,6 +402,11 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
    public async ValueTask<Result<BlobMetadata, StorageError>> GetMetadataAsync(BlobKey key, CancellationToken ct = default)
    {
       ObjectDisposedException.ThrowIf(_disposed, this);
+
+      if (key.IsEmpty)
+      {
+         return new(StorageError.InvalidKey("Blob key must not be empty.", Name));
+      }
 
       var uri = BuildObjectUri(key);
 
@@ -412,6 +447,16 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
    public async ValueTask<Result<bool, StorageError>> DeleteAsync(BlobKey key, string? ifMatchETag = null, CancellationToken ct = default)
    {
       ObjectDisposedException.ThrowIf(_disposed, this);
+
+      if (key.IsEmpty)
+      {
+         return new(StorageError.InvalidKey("Blob key must not be empty.", Name));
+      }
+
+      if (!StorageHeaderSanitizer.IsSafeOptionalHeaderValue(ifMatchETag))
+      {
+         return new(StorageError.InvalidArgument("If-Match header must be header-safe.", Name, key.Value));
+      }
 
       var uri = BuildObjectUri(key);
 
@@ -491,27 +536,38 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
             var md5Base64 = Convert.ToBase64String(MD5.HashData(batchBytes));
             var deleteUri = BuildBucketUri("delete=");
 
-            using var response = await SendWithRetryAsync(() =>
+            try
             {
-               var req = new HttpRequestMessage(HttpMethod.Post, deleteUri)
+               using var response = await SendWithRetryAsync(() =>
                {
-                  Content = new ByteArrayContent(batchBytes)
-               };
+                  var req = new HttpRequestMessage(HttpMethod.Post, deleteUri)
+                  {
+                     Content = new ByteArrayContent(batchBytes)
+                  };
 
-               req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/xml");
-               req.Content.Headers.TryAddWithoutValidation("Content-MD5", md5Base64);
-               _signer.SignRequest(req, _timeProvider.GetUtcNow(), shaHex);
-               return req;
-            }, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+                  req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/xml");
+                  req.Content.Headers.TryAddWithoutValidation("Content-MD5", md5Base64);
+                  _signer.SignRequest(req, _timeProvider.GetUtcNow(), shaHex);
+                  return req;
+               }, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
 
-            if (!response.IsSuccessStatusCode)
-            {
-               return new(await MapErrorResponseAsync(response, prefix, ct).ConfigureAwait(false));
+               if (!response.IsSuccessStatusCode)
+               {
+                  return new(await MapErrorResponseAsync(response, prefix, ct).ConfigureAwait(false));
+               }
+
+               var deleteRespXml = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+               var errorCount = S3XmlParser.CountDeleteErrors(deleteRespXml, fullKeys.Count);
+               deletedTotal += Math.Max(0, fullKeys.Count - errorCount);
             }
-
-            var deleteRespXml = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            var errorCount = S3XmlParser.CountDeleteErrors(deleteRespXml);
-            deletedTotal += Math.Max(0, fullKeys.Count - errorCount);
+            catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+            {
+               return new(StorageError.Timeout("S3 DeleteObjects request timed out.", Name, prefix, ex));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+               return new(StorageError.BackendUnavailable("S3 DeleteObjects request failed.", Name, prefix, ex));
+            }
          }
 
          if (!page.HasMore || string.IsNullOrEmpty(page.ContinuationToken))
@@ -620,7 +676,22 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
 
          if (!response.IsSuccessStatusCode)
          {
-            return new(await MapErrorResponseAsync(response, destinationKey.Value, ct).ConfigureAwait(false));
+            var err = await MapErrorResponseAsync(response, destinationKey.Value, ct).ConfigureAwait(false);
+
+            if (!overwrite && response.StatusCode == HttpStatusCode.PreconditionFailed)
+            {
+               return new(StorageError.AlreadyExists($"Destination blob '{destinationKey.Value}' already exists.", Name, destinationKey.Value));
+            }
+
+            return new(err);
+         }
+
+         var copyBody = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+         var (copyErrCode, copyErrMsg) = S3XmlParser.ParseError(copyBody);
+
+         if (!string.IsNullOrEmpty(copyErrCode))
+         {
+            return new(StorageError.BackendUnavailable($"{copyErrCode}: {copyErrMsg ?? "S3 CopyObject returned an error body."}", Name, destinationKey.Value));
          }
 
          return await GetMetadataAsync(destinationKey, ct).ConfigureAwait(false);
@@ -684,6 +755,12 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
       {
          foreach (var pair in request.QueryParameters)
          {
+            if (pair.Key.StartsWith("X-Amz-", StringComparison.OrdinalIgnoreCase))
+            {
+               return ValueTask.FromResult(new Result<PresignedUrlResult, StorageError>(
+                  StorageError.InvalidArgument("Reserved SigV4 'X-Amz-*' query parameters cannot be overridden.", Name, request.Key.Value)));
+            }
+
             extraQuery[pair.Key] = pair.Value;
          }
       }
@@ -824,9 +901,14 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
       ObjectDisposedException.ThrowIf(_disposed, this);
       ArgumentNullException.ThrowIfNull(content);
 
-      if (partNumber is < 1 or > 10_000)
+      if (key.IsEmpty)
       {
-         return new(StorageError.InvalidArgument("Part number must be between 1 and 10000.", Name, key.Value));
+         return new(StorageError.InvalidKey("Blob key must not be empty.", Name));
+      }
+
+      if (string.IsNullOrWhiteSpace(uploadId) || partNumber is < 1 or > 10_000)
+      {
+         return new(StorageError.InvalidArgument("UploadId must be non-empty and part number must be between 1 and 10000.", Name, key.Value));
       }
 
       var writer = new ArrayBufferWriter<byte>(65536);
@@ -869,12 +951,28 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
    {
       ObjectDisposedException.ThrowIf(_disposed, this);
 
-      if (parts is null || parts.Count == 0)
+      if (key.IsEmpty)
       {
-         return new(StorageError.InvalidArgument("At least one part is required.", Name, key.Value));
+         return new(StorageError.InvalidKey("Blob key must not be empty.", Name));
       }
 
-      var ordered = new List<MultipartPartInfo>(parts);
+      if (string.IsNullOrWhiteSpace(uploadId) || parts is null || parts.Count == 0)
+      {
+         return new(StorageError.InvalidArgument("UploadId and at least one part are required.", Name, key.Value));
+      }
+
+      var ordered = new List<MultipartPartInfo>(parts.Count);
+
+      for (var i = 0; i < parts.Count; i++)
+      {
+         if (parts[i] is null)
+         {
+            return new(StorageError.InvalidArgument("Multipart part entries must not be null.", Name, key.Value));
+         }
+
+         ordered.Add(parts[i]);
+      }
+
       ordered.Sort(static (a, b) => a.PartNumber.CompareTo(b.PartNumber));
 
       var xml = S3XmlParser.BuildCompleteMultipartXml(ordered);
@@ -902,7 +1000,14 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
          }
 
          var respXml = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-         var etag = S3XmlParser.ParseCompleteMultipartETag(respXml) ?? response.Headers.ETag?.Tag ?? "\"\"";
+         var (errCode, errMessage) = S3XmlParser.ParseError(respXml);
+
+         if (!string.IsNullOrEmpty(errCode))
+         {
+            return new(StorageError.BackendUnavailable($"{errCode}: {errMessage ?? "S3 CompleteMultipartUpload returned an error body."}", Name, key.Value));
+         }
+
+         var etag = S3XmlParser.ParseCompleteMultipartETag(respXml) ?? response.Headers.ETag?.Tag;
 
          var metaResult = await GetMetadataAsync(key, ct).ConfigureAwait(false);
 
@@ -925,7 +1030,7 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
             StoreName = Name,
             ContentLength = total,
             ContentType = MagicMimeInspector.GetMimeTypeForExtension(key.AsSpan()),
-            ETag = StorageHeaderSanitizer.FormatStrongETag(etag),
+            ETag = FormatOptionalETag(etag),
             CreatedAtUtc = now,
             LastModifiedUtc = now
          });
@@ -944,6 +1049,16 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
    public async ValueTask<VoidResult<StorageError>> AbortMultipartUploadAsync(string uploadId, BlobKey key, CancellationToken ct = default)
    {
       ObjectDisposedException.ThrowIf(_disposed, this);
+
+      if (key.IsEmpty)
+      {
+         return new(StorageError.InvalidKey("Blob key must not be empty.", Name));
+      }
+
+      if (string.IsNullOrWhiteSpace(uploadId))
+      {
+         return new(StorageError.InvalidArgument("UploadId must not be empty.", Name, key.Value));
+      }
 
       var uri = BuildObjectUri(key, $"uploadId={Uri.EscapeDataString(uploadId)}");
 
@@ -1031,6 +1146,11 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
 
          if (!response.IsSuccessStatusCode)
          {
+            if (opts.WriteMode == BlobWriteMode.CreateOnly && response.StatusCode == HttpStatusCode.PreconditionFailed)
+            {
+               return new(StorageError.AlreadyExists($"Blob '{key.Value}' already exists.", Name, key.Value));
+            }
+
             return new(await MapErrorResponseAsync(response, key.Value, ct).ConfigureAwait(false));
          }
 
@@ -1076,6 +1196,11 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
       long maxBytes,
       CancellationToken ct)
    {
+      if (opts.WriteMode != BlobWriteMode.Overwrite)
+      {
+         return new(StorageError.Unsupported("Conditional WriteMode (CreateOnly/IfMatch) is not supported for streaming S3 multipart uploads exceeding the single-PUT threshold.", Name, key.Value));
+      }
+
       var initResult = await InitiateMultipartUploadAsync(key, opts with { ContentType = contentType }, ct).ConfigureAwait(false);
 
       if (initResult.Failed)
@@ -1160,7 +1285,14 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
          }
 
          var completed = await CompleteMultipartUploadAsync(uploadId, key, parts, ct).ConfigureAwait(false);
-         return completed.HasValue ? new(completed.Success with { Sha256Hex = shaHex }) : completed;
+
+         if (completed.Failed)
+         {
+            await AbortMultipartUploadAsync(uploadId, key, CancellationToken.None).ConfigureAwait(false);
+            return completed;
+         }
+
+         return new(completed.Success with { Sha256Hex = shaHex });
       }
       catch
       {
@@ -1359,7 +1491,7 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
       var contentLength = response.Content.Headers.ContentLength ?? 0;
       var contentType = response.Content.Headers.ContentType?.ToString()
          ?? MagicMimeInspector.GetMimeTypeForExtension(key.AsSpan());
-      var etag = response.Headers.ETag?.Tag ?? "\"\"";
+      var etag = response.Headers.ETag?.Tag;
       var lastModified = response.Content.Headers.LastModified ?? _timeProvider.GetUtcNow();
       var cacheControl = response.Headers.CacheControl?.ToString();
       var contentDisposition = response.Content.Headers.ContentDisposition?.ToString();
@@ -1392,7 +1524,7 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
          StoreName = Name,
          ContentLength = contentLength,
          ContentType = contentType,
-         ETag = StorageHeaderSanitizer.FormatStrongETag(etag),
+         ETag = FormatOptionalETag(etag),
          CreatedAtUtc = lastModified,
          LastModifiedUtc = lastModified,
          CacheControl = cacheControl,
@@ -1430,6 +1562,23 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
          HttpStatusCode.RequestEntityTooLarge => StorageError.PayloadTooLarge(msg, Name, key),
          _ => StorageError.BackendUnavailable(msg, Name, key)
       };
+   }
+
+   private static string FormatOptionalETag(string? rawETag)
+   {
+      if (string.IsNullOrWhiteSpace(rawETag) || string.Equals(rawETag.Trim(), "\"\"", StringComparison.Ordinal))
+      {
+         return "\"\"";
+      }
+
+      try
+      {
+         return StorageHeaderSanitizer.FormatStrongETag(rawETag);
+      }
+      catch (ArgumentException)
+      {
+         return "\"\"";
+      }
    }
 
    private sealed class ResponseOwningStream(Stream inner, HttpResponseMessage response) : Stream
@@ -1478,8 +1627,14 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
 
             if (disposing)
             {
-               inner.Dispose();
-               response.Dispose();
+               try
+               {
+                  inner.Dispose();
+               }
+               finally
+               {
+                  response.Dispose();
+               }
             }
          }
 
@@ -1491,8 +1646,15 @@ public sealed class S3BlobStore : IMultipartBlobStore, IDisposable
          if (!_disposed)
          {
             _disposed = true;
-            await inner.DisposeAsync().ConfigureAwait(false);
-            response.Dispose();
+
+            try
+            {
+               await inner.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+               response.Dispose();
+            }
          }
 
          await base.DisposeAsync().ConfigureAwait(false);

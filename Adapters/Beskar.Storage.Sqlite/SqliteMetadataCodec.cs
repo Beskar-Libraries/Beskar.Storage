@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.ObjectModel;
+using System.Globalization;
 using System.Text;
 using Beskar.Memory.Writers;
 
@@ -24,7 +25,7 @@ internal static class SqliteMetadataCodec
       if (dictionary.Count > MaxEntries)
       {
          encoded = [];
-         error = $"Metadata dictionary exceeds the maximum limit of {MaxEntries} entries.";
+         error = $"Metadata dictionary exceeds the maximum limit of {MaxEntries.ToString(CultureInfo.InvariantCulture)} entries.";
          return false;
       }
 
@@ -68,11 +69,20 @@ internal static class SqliteMetadataCodec
       return encoded;
    }
 
-   public static byte[] EncodeStringList(IReadOnlyList<string>? values)
+   public static bool TryEncodeStringList(IReadOnlyList<string>? values, out byte[] encoded, out string? error)
    {
       if (values is null || values.Count == 0)
       {
-         return [];
+         encoded = [];
+         error = null;
+         return true;
+      }
+
+      if (values.Count > MaxEntries)
+      {
+         encoded = [];
+         error = $"String list exceeds the maximum limit of {MaxEntries.ToString(CultureInfo.InvariantCulture)} entries.";
+         return false;
       }
 
       Span<byte> stack = stackalloc byte[256];
@@ -87,7 +97,9 @@ internal static class SqliteMetadataCodec
             WriteString(ref writer, values[i] ?? string.Empty);
          }
 
-         return writer.WrittenSpan.ToArray();
+         encoded = writer.WrittenSpan.ToArray();
+         error = null;
+         return true;
       }
       finally
       {
@@ -95,11 +107,18 @@ internal static class SqliteMetadataCodec
       }
    }
 
-   public static IReadOnlyList<string>? DecodeStringList(ReadOnlySpan<byte> bytes)
+   public static bool TryDecodeStringList(ReadOnlySpan<byte> bytes, out IReadOnlyList<string>? values)
    {
+      if (bytes.IsEmpty)
+      {
+         values = null;
+         return true;
+      }
+
       if (bytes.Length < 4)
       {
-         return null;
+         values = null;
+         return false;
       }
 
       var offset = 0;
@@ -108,7 +127,8 @@ internal static class SqliteMetadataCodec
 
       if (count <= 0 || count > MaxEntries)
       {
-         return null;
+         values = null;
+         return false;
       }
 
       var list = new List<string>(count);
@@ -117,13 +137,21 @@ internal static class SqliteMetadataCodec
       {
          if (!TryReadString(bytes, ref offset, out var item))
          {
-            break;
+            values = null;
+            return false;
          }
 
          list.Add(item);
       }
 
-      return list.Count == 0 ? null : list;
+      if (offset != bytes.Length)
+      {
+         values = null;
+         return false;
+      }
+
+      values = list;
+      return true;
    }
 
    public static IReadOnlyDictionary<string, string> Decode(ReadOnlySpan<byte> bytes)

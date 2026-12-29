@@ -66,8 +66,7 @@ public sealed class BlobStoreRouter : IBlobStoreRouter, IDisposable, IAsyncDispo
          }
       }
 
-      ruleList.Sort(static (a, b) => a.Priority.CompareTo(b.Priority));
-      _rules = [.. ruleList];
+      _rules = [.. ruleList.OrderBy(static r => r.Priority)];
       _observer = options.Observers.Count == 0 ? ShieldedStorageObserver.Empty : new ShieldedStorageObserver(options.Observers);
       _timeProvider = options.TimeProvider ?? TimeProvider.System;
    }
@@ -84,6 +83,7 @@ public sealed class BlobStoreRouter : IBlobStoreRouter, IDisposable, IAsyncDispo
    /// <inheritdoc />
    public Result<IBlobStore, StorageError> GetStore(string? storeName = null)
    {
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
       var target = string.IsNullOrWhiteSpace(storeName) ? DefaultStoreName : storeName.Trim();
 
       if (_stores.TryGetValue(target, out var store))
@@ -125,7 +125,10 @@ public sealed class BlobStoreRouter : IBlobStoreRouter, IDisposable, IAsyncDispo
       string? storeName = null,
       CancellationToken ct = default)
    {
-      var effectiveStoreName = storeName ?? options?.StoreName;
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+      ArgumentNullException.ThrowIfNull(content);
+
+      var effectiveStoreName = string.IsNullOrWhiteSpace(storeName) ? options?.StoreName : storeName;
       long? knownLength = content.CanSeek ? content.Length - content.Position : null;
       var storeResult = ResolveStore(key, effectiveStoreName, options?.ContentType, knownLength);
 
@@ -166,7 +169,8 @@ public sealed class BlobStoreRouter : IBlobStoreRouter, IDisposable, IAsyncDispo
       string? storeName = null,
       CancellationToken ct = default)
    {
-      var effectiveStoreName = storeName ?? options?.StoreName;
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+      var effectiveStoreName = string.IsNullOrWhiteSpace(storeName) ? options?.StoreName : storeName;
       var storeResult = ResolveStore(key, effectiveStoreName, options?.ContentType, content.Length);
 
       if (storeResult.Failed)
@@ -338,10 +342,18 @@ public sealed class BlobStoreRouter : IBlobStoreRouter, IDisposable, IAsyncDispo
    }
 
    /// <inheritdoc />
-   public async ValueTask<Result<BlobMetadata, StorageError>> CopyAcrossStoresAsync(
+   public ValueTask<Result<BlobMetadata, StorageError>> CopyAcrossStoresAsync(
       BlobCopyOptions options,
       CancellationToken ct = default)
+      => CopyAcrossStoresCoreAsync(options, sourceIfMatchETag: null, emitCopyTelemetry: true, ct);
+
+   private async ValueTask<Result<BlobMetadata, StorageError>> CopyAcrossStoresCoreAsync(
+      BlobCopyOptions options,
+      string? sourceIfMatchETag,
+      bool emitCopyTelemetry,
+      CancellationToken ct)
    {
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
       ArgumentNullException.ThrowIfNull(options);
 
       var sourceStoreResult = GetStore(options.SourceStore);
@@ -351,7 +363,8 @@ public sealed class BlobStoreRouter : IBlobStoreRouter, IDisposable, IAsyncDispo
          return new(sourceStoreResult.Error);
       }
 
-      var destStoreResult = GetStore(options.DestinationStore ?? options.SourceStore);
+      var effectiveDestStore = string.IsNullOrWhiteSpace(options.DestinationStore) ? options.SourceStore : options.DestinationStore;
+      var destStoreResult = GetStore(effectiveDestStore);
 
       if (destStoreResult.Failed)
       {
@@ -364,54 +377,92 @@ public sealed class BlobStoreRouter : IBlobStoreRouter, IDisposable, IAsyncDispo
 
       Result<BlobMetadata, StorageError> result;
 
-      if (string.Equals(srcStore.Name, dstStore.Name, StringComparison.Ordinal) && options.OverridePutOptions is null)
+      if (string.Equals(srcStore.Name, dstStore.Name, StringComparison.Ordinal)
+         && options.OverridePutOptions is null
+         && options.PreserveMetadata
+         && sourceIfMatchETag is null)
       {
          result = await srcStore.CopyAsync(options.SourceKey, options.DestinationKey, options.Overwrite, ct).ConfigureAwait(false);
       }
       else
       {
-         var readResult = await srcStore.OpenReadAsync(options.SourceKey, ct: ct).ConfigureAwait(false);
+         var readOpts = sourceIfMatchETag is null ? null : new BlobReadOptions { IfMatchETag = sourceIfMatchETag };
+         var readResult = await srcStore.OpenReadAsync(options.SourceKey, readOpts, ct).ConfigureAwait(false);
 
          if (readResult.Failed)
          {
+            if (emitCopyTelemetry)
+            {
+               await EmitTelemetryAsync(
+                  StorageOperationKind.Copy,
+                  srcStore.Name,
+                  options.SourceKey.Value,
+                  0,
+                  null,
+                  _timeProvider.GetElapsedTime(start),
+                  succeeded: false,
+                  readResult.Error,
+                  null,
+                  dstStore.Name,
+                  options.DestinationKey.Value,
+                  ct).ConfigureAwait(false);
+            }
+
             return new(readResult.Error);
          }
 
          await using var handle = readResult.Success;
          var srcMeta = handle.Metadata;
-         var putOpts = options.OverridePutOptions ?? new BlobPutOptions
+         BlobPutOptions putOpts;
+
+         if (options.OverridePutOptions is not null)
          {
-            ContentType = options.PreserveMetadata ? srcMeta.ContentType : null,
-            ExpectedSha256Hex = srcMeta.Sha256Hex,
-            WriteMode = options.Overwrite ? BlobWriteMode.Overwrite : BlobWriteMode.CreateOnly,
-            CacheControl = options.PreserveMetadata ? srcMeta.CacheControl : null,
-            ContentDisposition = options.PreserveMetadata ? srcMeta.ContentDisposition : null,
-            ContentEncoding = options.PreserveMetadata ? srcMeta.ContentEncoding : ContentCompression.None,
-            Tier = options.PreserveMetadata ? srcMeta.Tier : StorageTier.Hot,
-            ExpiresAtUtc = options.PreserveMetadata ? srcMeta.ExpiresAtUtc : null,
-            CustomMetadata = options.PreserveMetadata ? srcMeta.CustomMetadata : null,
-            Tags = options.PreserveMetadata ? srcMeta.Tags : null,
-            VerifyMagicBytes = srcMeta.ContentEncoding == ContentCompression.None
-         };
+            var ov = options.OverridePutOptions;
+            putOpts = ov with
+            {
+               WriteMode = !options.Overwrite && ov.WriteMode == BlobWriteMode.Overwrite ? BlobWriteMode.CreateOnly : ov.WriteMode,
+               ExpectedSha256Hex = ov.ExpectedSha256Hex ?? srcMeta.Sha256Hex
+            };
+         }
+         else
+         {
+            putOpts = new BlobPutOptions
+            {
+               ContentType = options.PreserveMetadata ? srcMeta.ContentType : null,
+               ExpectedSha256Hex = srcMeta.Sha256Hex,
+               WriteMode = options.Overwrite ? BlobWriteMode.Overwrite : BlobWriteMode.CreateOnly,
+               CacheControl = options.PreserveMetadata ? srcMeta.CacheControl : null,
+               ContentDisposition = options.PreserveMetadata ? srcMeta.ContentDisposition : null,
+               ContentEncoding = options.PreserveMetadata ? srcMeta.ContentEncoding : ContentCompression.None,
+               Tier = options.PreserveMetadata ? srcMeta.Tier : StorageTier.Hot,
+               ExpiresAtUtc = options.PreserveMetadata ? srcMeta.ExpiresAtUtc : null,
+               CustomMetadata = options.PreserveMetadata ? srcMeta.CustomMetadata : null,
+               Tags = options.PreserveMetadata ? srcMeta.Tags : null,
+               VerifyMagicBytes = true
+            };
+         }
 
          result = await dstStore.PutAsync(options.DestinationKey, handle.Content, putOpts, ct).ConfigureAwait(false);
       }
 
-      var elapsed = _timeProvider.GetElapsedTime(start);
+      if (emitCopyTelemetry)
+      {
+         var elapsed = _timeProvider.GetElapsedTime(start);
 
-      await EmitTelemetryAsync(
-         StorageOperationKind.Copy,
-         srcStore.Name,
-         options.SourceKey.Value,
-         result.HasValue ? result.Success.ContentLength : 0,
-         result.HasValue ? result.Success.ContentType : null,
-         elapsed,
-         result.HasValue,
-         result.Failed ? result.Error : default,
-         null,
-         dstStore.Name,
-         options.DestinationKey.Value,
-         ct).ConfigureAwait(false);
+         await EmitTelemetryAsync(
+            StorageOperationKind.Copy,
+            srcStore.Name,
+            options.SourceKey.Value,
+            result.HasValue ? result.Success.ContentLength : 0,
+            result.HasValue ? result.Success.ContentType : null,
+            elapsed,
+            result.HasValue,
+            result.Failed ? result.Error : default,
+            null,
+            dstStore.Name,
+            options.DestinationKey.Value,
+            ct).ConfigureAwait(false);
+      }
 
       return result;
    }
@@ -421,6 +472,7 @@ public sealed class BlobStoreRouter : IBlobStoreRouter, IDisposable, IAsyncDispo
       BlobCopyOptions options,
       CancellationToken ct = default)
    {
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
       ArgumentNullException.ThrowIfNull(options);
 
       var srcStoreResult = GetStore(options.SourceStore);
@@ -430,7 +482,8 @@ public sealed class BlobStoreRouter : IBlobStoreRouter, IDisposable, IAsyncDispo
          return new(srcStoreResult.Error);
       }
 
-      var dstStoreResult = GetStore(options.DestinationStore ?? options.SourceStore);
+      var effectiveDestStore = string.IsNullOrWhiteSpace(options.DestinationStore) ? options.SourceStore : options.DestinationStore;
+      var dstStoreResult = GetStore(effectiveDestStore);
 
       if (dstStoreResult.Failed)
       {
@@ -445,19 +498,45 @@ public sealed class BlobStoreRouter : IBlobStoreRouter, IDisposable, IAsyncDispo
          return await srcStore.GetMetadataAsync(options.SourceKey, ct).ConfigureAwait(false);
       }
 
+      var start = _timeProvider.GetTimestamp();
       var sourceMetaRes = await srcStore.GetMetadataAsync(options.SourceKey, ct).ConfigureAwait(false);
 
       if (sourceMetaRes.Failed)
       {
+         await EmitTelemetryAsync(
+            StorageOperationKind.Move,
+            srcStore.Name,
+            options.SourceKey.Value,
+            0,
+            null,
+            _timeProvider.GetElapsedTime(start),
+            succeeded: false,
+            sourceMetaRes.Error,
+            null,
+            dstStore.Name,
+            options.DestinationKey.Value,
+            ct).ConfigureAwait(false);
          return sourceMetaRes;
       }
 
       var sourceETag = sourceMetaRes.Success.ETag;
-      var start = _timeProvider.GetTimestamp();
-      var copyResult = await CopyAcrossStoresAsync(options, ct).ConfigureAwait(false);
+      var copyResult = await CopyAcrossStoresCoreAsync(options, sourceIfMatchETag: sourceETag, emitCopyTelemetry: false, ct).ConfigureAwait(false);
 
       if (copyResult.Failed)
       {
+         await EmitTelemetryAsync(
+            StorageOperationKind.Move,
+            srcStore.Name,
+            options.SourceKey.Value,
+            0,
+            null,
+            _timeProvider.GetElapsedTime(start),
+            succeeded: false,
+            copyResult.Error,
+            null,
+            dstStore.Name,
+            options.DestinationKey.Value,
+            ct).ConfigureAwait(false);
          return copyResult;
       }
 

@@ -175,9 +175,11 @@ internal static class StaticAndMediaEndpoints
          ctx.Response.Headers.Vary = options.RequireAuth ? "Accept, Authorization, X-Api-Key" : "Accept";
          ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
          ctx.Response.Headers["X-Beskar-Dimensions"] = $"{output.Width.ToString(CultureInfo.InvariantCulture)}x{output.Height.ToString(CultureInfo.InvariantCulture)}";
-         ctx.Response.Headers.CacheControl = options.RequireAuth
-            ? "private, max-age=3600, must-revalidate"
-            : "public, max-age=31536000, immutable";
+         ctx.Response.Headers.CacheControl = expMs is not null
+            ? "private, no-store"
+            : options.RequireAuth
+               ? "private, max-age=3600, must-revalidate"
+               : "public, max-age=31536000, immutable";
 
          if (ctx.Request.Headers.TryGetValue("If-None-Match", out var inm)
             && StorageHeaderSanitizer.ETagMatches(inm.ToString(), output.ETag))

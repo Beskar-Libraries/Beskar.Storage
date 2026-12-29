@@ -15,6 +15,8 @@ internal sealed class BoundedRequestStream : Stream
       _maxBytes = maxBytes;
    }
 
+   public bool LimitExceeded { get; private set; }
+
    public override bool CanRead => _inner.CanRead;
 
    public override bool CanSeek => false;
@@ -80,6 +82,7 @@ internal sealed class BoundedRequestStream : Stream
 
       if (remaining < 0)
       {
+         LimitExceeded = true;
          throw new InvalidDataException("Request body exceeds configured maximum byte limit.");
       }
 
@@ -98,6 +101,7 @@ internal sealed class BoundedRequestStream : Stream
 
       if (_totalRead > _maxBytes)
       {
+         LimitExceeded = true;
          throw new InvalidDataException("Request body exceeds configured maximum byte limit.");
       }
    }

@@ -24,6 +24,7 @@ public sealed class BeskarStorageBuilder
    private readonly List<Func<IServiceProvider, IStorageObserver>> _observerFactories = [];
 
    private string? _defaultStoreName;
+   private int? _defaultStoreIndex;
    private MimePolicy _mimePolicy = MimePolicy.Default;
    private HmacPresignOptions? _presignOptions;
    private StaticAssetOptions? _staticAssetOptions;
@@ -45,6 +46,7 @@ public sealed class BeskarStorageBuilder
    {
       ArgumentException.ThrowIfNullOrWhiteSpace(storeName);
       _defaultStoreName = storeName;
+      _defaultStoreIndex = null;
       return this;
    }
 
@@ -68,11 +70,21 @@ public sealed class BeskarStorageBuilder
    public BeskarStorageBuilder AddStore(Func<IServiceProvider, IBlobStore> factory, bool isDefault = false, string? defaultNameHint = null)
    {
       ArgumentNullException.ThrowIfNull(factory);
+      var index = _storeFactories.Count;
       _storeFactories.Add((factory, Owned: true));
 
-      if ((isDefault || _defaultStoreName is null) && !string.IsNullOrWhiteSpace(defaultNameHint))
+      if (isDefault || (_defaultStoreName is null && _defaultStoreIndex is null))
       {
-         _defaultStoreName = defaultNameHint;
+         if (!string.IsNullOrWhiteSpace(defaultNameHint))
+         {
+            _defaultStoreName = defaultNameHint;
+            _defaultStoreIndex = null;
+         }
+         else
+         {
+            _defaultStoreName = null;
+            _defaultStoreIndex = index;
+         }
       }
 
       return this;
@@ -84,9 +96,10 @@ public sealed class BeskarStorageBuilder
       ArgumentNullException.ThrowIfNull(store);
       _storeFactories.Add((_ => store, Owned: false));
 
-      if (isDefault || _defaultStoreName is null)
+      if (isDefault || (_defaultStoreName is null && _defaultStoreIndex is null))
       {
          _defaultStoreName = store.Name;
+         _defaultStoreIndex = null;
       }
 
       return this;
@@ -97,9 +110,10 @@ public sealed class BeskarStorageBuilder
    {
       ArgumentNullException.ThrowIfNull(options);
 
-      if (isDefault || _defaultStoreName is null)
+      if (isDefault || (_defaultStoreName is null && _defaultStoreIndex is null))
       {
          _defaultStoreName = options.Name;
+         _defaultStoreIndex = null;
       }
 
       _storeFactories.Add((sp =>
@@ -127,9 +141,10 @@ public sealed class BeskarStorageBuilder
    {
       var opts = options ?? new InMemoryBlobStoreOptions();
 
-      if (isDefault || _defaultStoreName is null)
+      if (isDefault || (_defaultStoreName is null && _defaultStoreIndex is null))
       {
          _defaultStoreName = opts.Name;
+         _defaultStoreIndex = null;
       }
 
       _storeFactories.Add((sp =>
@@ -156,9 +171,10 @@ public sealed class BeskarStorageBuilder
    {
       ArgumentNullException.ThrowIfNull(options);
 
-      if (isDefault || _defaultStoreName is null)
+      if (isDefault || (_defaultStoreName is null && _defaultStoreIndex is null))
       {
          _defaultStoreName = options.Name;
+         _defaultStoreIndex = null;
       }
 
       _storeFactories.Add((sp =>
@@ -279,6 +295,7 @@ public sealed class BeskarStorageBuilder
       var routingRules = _routingRules.ToArray();
       var observerFactories = _observerFactories.ToArray();
       var defaultStoreName = _defaultStoreName;
+      var defaultStoreIndex = _defaultStoreIndex;
 
       Services.AddSingleton<IBlobStoreRouter>(sp =>
       {
@@ -322,7 +339,11 @@ public sealed class BeskarStorageBuilder
                observers.Add(diObserver);
             }
 
-            var resolvedDefault = !string.IsNullOrWhiteSpace(defaultStoreName) ? defaultStoreName : stores[0].Name;
+            var resolvedDefault = !string.IsNullOrWhiteSpace(defaultStoreName)
+               ? defaultStoreName
+               : defaultStoreIndex is >= 0 && defaultStoreIndex.Value < stores.Count
+                  ? stores[defaultStoreIndex.Value].Name
+                  : stores[0].Name;
             return new BlobStoreRouter(
                stores,
                new BlobStoreRouterOptions
@@ -342,6 +363,10 @@ public sealed class BeskarStorageBuilder
                   if (ownedStores[i] is IDisposable d)
                   {
                      d.Dispose();
+                  }
+                  else if (ownedStores[i] is IAsyncDisposable ad)
+                  {
+                     ad.DisposeAsync().AsTask().GetAwaiter().GetResult();
                   }
                }
                catch
@@ -364,7 +389,7 @@ public sealed class BeskarStorageBuilder
             throw new InvalidOperationException($"Default storage store '{router.DefaultStoreName}' could not be resolved: {storeResult.Error.Message}");
          }
 
-         return storeResult.Success;
+         return NonOwningBlobStoreProxy.Wrap(storeResult.Success);
       });
 
       var extraSources = _staticAssetSources.ToArray();

@@ -9,6 +9,7 @@ using Beskar.Storage.Contracts.Primitives;
 using Beskar.Storage.Security;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -253,7 +254,18 @@ internal static class StorageApiEndpoints
 
          try
          {
-            form = await ctx.Request.ReadFormAsync(ctx.RequestAborted).ConfigureAwait(false);
+            var boundedFormOptions = new FormOptions
+            {
+               MultipartBodyLengthLimit = options.MaxUploadBytes,
+               ValueLengthLimit = (int)Math.Min(Math.Max(options.MaxUploadBytes, 1L), 4L * 1024 * 1024)
+            };
+            var formFeature = new FormFeature(ctx.Request, boundedFormOptions);
+            form = await formFeature.ReadFormAsync(ctx.RequestAborted).ConfigureAwait(false);
+         }
+         catch (InvalidDataException ex) when (ex.Message.Contains("limit", StringComparison.OrdinalIgnoreCase))
+         {
+            await StorageHttpHelpers.WriteErrorJsonAsync(ctx, StorageError.PayloadTooLarge("Uploaded payload exceeds maximum upload size.", store), ctx.RequestAborted).ConfigureAwait(false);
+            return;
          }
          catch (InvalidDataException)
          {
@@ -337,7 +349,7 @@ internal static class StorageApiEndpoints
             return;
          }
 
-         await HandleBlobGetOrHeadAsync(ctx, store, key, isHead: false, overrideDisposition: null).ConfigureAwait(false);
+         await HandleBlobGetOrHeadAsync(ctx, store, key, isHead: false, overrideDisposition: null, isPrivateResponse: options.RequireAuthForReads).ConfigureAwait(false);
       });
 
       endpoints.MapMethods($"{prefix}/blobs/{{store}}/{{*key}}", ["HEAD"], async ctx =>
@@ -351,7 +363,7 @@ internal static class StorageApiEndpoints
             return;
          }
 
-         await HandleBlobGetOrHeadAsync(ctx, store, key, isHead: true, overrideDisposition: null).ConfigureAwait(false);
+         await HandleBlobGetOrHeadAsync(ctx, store, key, isHead: true, overrideDisposition: null, isPrivateResponse: options.RequireAuthForReads).ConfigureAwait(false);
       });
 
       endpoints.MapDelete($"{prefix}/blobs/{{store}}/{{*key}}", async ctx =>
@@ -749,7 +761,7 @@ internal static class StorageApiEndpoints
 
          if (method is PresignMethod.Get or PresignMethod.Head)
          {
-            await HandleBlobGetOrHeadAsync(ctx, store, key, isHead: method == PresignMethod.Head, claims.ContentDisposition).ConfigureAwait(false);
+            await HandleBlobGetOrHeadAsync(ctx, store, key, isHead: method == PresignMethod.Head, claims.ContentDisposition, isPrivateResponse: false, isExpiringSigned: true).ConfigureAwait(false);
             return;
          }
 
@@ -770,6 +782,7 @@ internal static class StorageApiEndpoints
             var putOpts = new BlobPutOptions
             {
                ContentType = claims.RequiredContentType ?? ctx.Request.ContentType,
+               ContentDisposition = claims.ContentDisposition,
                MaxBytes = effectiveLimit,
                VerifyMagicBytes = true,
                StoreName = store
@@ -964,7 +977,15 @@ internal static class StorageApiEndpoints
             return;
          }
 
-         var storeName = ctx.GetRouteValue("store")?.ToString() ?? string.Empty;
+         var storeNameRes = StoreName.TryCreate(ctx.GetRouteValue("store")?.ToString() ?? string.Empty);
+
+         if (storeNameRes.Failed)
+         {
+            await StorageHttpHelpers.WriteErrorJsonAsync(ctx, storeNameRes.Error, ctx.RequestAborted).ConfigureAwait(false);
+            return;
+         }
+
+         var storeName = storeNameRes.Success.Value;
          var uploadId = ctx.GetRouteValue("uploadId")?.ToString() ?? string.Empty;
 
          if (!int.TryParse(ctx.GetRouteValue("partNumber")?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var partNumber)
@@ -1040,7 +1061,15 @@ internal static class StorageApiEndpoints
             return;
          }
 
-         var storeName = ctx.GetRouteValue("store")?.ToString() ?? string.Empty;
+         var storeNameRes = StoreName.TryCreate(ctx.GetRouteValue("store")?.ToString() ?? string.Empty);
+
+         if (storeNameRes.Failed)
+         {
+            await StorageHttpHelpers.WriteErrorJsonAsync(ctx, storeNameRes.Error, ctx.RequestAborted).ConfigureAwait(false);
+            return;
+         }
+
+         var storeName = storeNameRes.Success.Value;
          var uploadId = ctx.GetRouteValue("uploadId")?.ToString() ?? string.Empty;
          var keyRes = BlobKey.TryCreate(ctx.GetRouteValue("key")?.ToString() ?? string.Empty);
 
@@ -1123,7 +1152,15 @@ internal static class StorageApiEndpoints
             return;
          }
 
-         var storeName = ctx.GetRouteValue("store")?.ToString() ?? string.Empty;
+         var storeNameRes = StoreName.TryCreate(ctx.GetRouteValue("store")?.ToString() ?? string.Empty);
+
+         if (storeNameRes.Failed)
+         {
+            await StorageHttpHelpers.WriteErrorJsonAsync(ctx, storeNameRes.Error, ctx.RequestAborted).ConfigureAwait(false);
+            return;
+         }
+
+         var storeName = storeNameRes.Success.Value;
          var uploadId = ctx.GetRouteValue("uploadId")?.ToString() ?? string.Empty;
          var keyRes = BlobKey.TryCreate(ctx.GetRouteValue("key")?.ToString() ?? string.Empty);
 
@@ -1137,7 +1174,7 @@ internal static class StorageApiEndpoints
 
          if (storeRes.Failed || storeRes.Success is not IMultipartBlobStore mpStore)
          {
-            ctx.Response.StatusCode = StatusCodes.Status404NotFound;
+            await StorageHttpHelpers.WriteErrorJsonAsync(ctx, storeRes.Failed ? storeRes.Error : StorageError.Unsupported("Store does not support multipart uploads.", storeName), ctx.RequestAborted).ConfigureAwait(false);
             return;
          }
 
@@ -1158,7 +1195,9 @@ internal static class StorageApiEndpoints
       string rawStore,
       string rawKey,
       bool isHead,
-      string? overrideDisposition)
+      string? overrideDisposition,
+      bool isPrivateResponse = false,
+      bool isExpiringSigned = false)
    {
       var storeNameRes = StoreName.TryCreate(rawStore);
 
@@ -1201,7 +1240,9 @@ internal static class StorageApiEndpoints
          store,
          isHead,
          overrideDisposition,
-         ctx.RequestAborted).ConfigureAwait(false);
+         ctx.RequestAborted,
+         isPrivateResponse,
+         isExpiringSigned).ConfigureAwait(false);
    }
 
    private static BlobPutOptions BuildPutOptionsFromHeaders(HttpContext ctx, StorageApiOptions options, string store)
@@ -1210,14 +1251,14 @@ internal static class StorageApiEndpoints
       var writeMode = BlobWriteMode.Overwrite;
       string? ifMatch = null;
 
-      if (headers.TryGetValue("If-None-Match", out var inm) && string.Equals(inm.ToString().Trim(), "*", StringComparison.Ordinal))
-      {
-         writeMode = BlobWriteMode.CreateOnly;
-      }
-      else if (headers.TryGetValue("If-Match", out var im) && !string.IsNullOrWhiteSpace(im))
+      if (headers.TryGetValue("If-Match", out var im) && !string.IsNullOrWhiteSpace(im))
       {
          writeMode = BlobWriteMode.IfMatch;
          ifMatch = im.ToString();
+      }
+      else if (headers.TryGetValue("If-None-Match", out var inm) && string.Equals(inm.ToString().Trim(), "*", StringComparison.Ordinal))
+      {
+         writeMode = BlobWriteMode.CreateOnly;
       }
 
       var customMeta = new Dictionary<string, string>(StringComparer.Ordinal);

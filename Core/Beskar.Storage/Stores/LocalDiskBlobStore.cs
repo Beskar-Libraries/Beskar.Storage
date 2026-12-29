@@ -25,6 +25,8 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
    private readonly IMimeInspector _mimeInspector;
    private readonly TimeProvider _timeProvider;
    private readonly KeyedAsyncLockTable _locks = new(128);
+   private readonly KeyedAsyncLockTable _multipartLocks = new(64);
+
    private readonly string _rootDirectory;
    private readonly string _objectsDirectory;
    private readonly string _tempDirectory;
@@ -124,7 +126,7 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
 
       if (opts.VerifyMagicBytes)
       {
-         var mimeResult = _mimeInspector.Verify(peekable.PeekedSpan, key, opts.ContentType);
+         var mimeResult = MagicMimeInspector.VerifyForOptions(_mimeInspector, peekable.PeekedSpan, key, opts);
 
          if (mimeResult.Failed)
          {
@@ -328,7 +330,7 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
       var metaPath = Path.Combine(shardDir, $"{keyHash}.meta");
 
       BlobMetadata? metadata;
-      string dataPath;
+      FileStream? fs = null;
 
       using (await _locks.AcquireAsync(key.Value, ct).ConfigureAwait(false))
       {
@@ -337,86 +339,95 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
             return new(StorageError.NotFound($"Blob '{key.Value}' was not found.", Name, key.Value));
          }
 
-         dataPath = Path.Combine(shardDir, dataFileName);
+         if (!IsSafeDataFileName(dataFileName))
+         {
+            return new(StorageError.BackendUnavailable($"Blob metadata for '{key.Value}' references an invalid file name.", Name, key.Value));
+         }
 
-         if (!File.Exists(dataPath))
+         var dataPath = Path.Combine(shardDir, dataFileName);
+
+         if (!File.Exists(dataPath) || IsReparsePoint(dataPath))
          {
             return new(StorageError.NotFound($"Blob payload for '{key.Value}' was not found on disk.", Name, key.Value));
          }
-      }
 
-      var hasIfMatch = !string.IsNullOrEmpty(opts.IfMatchETag);
-      var hasIfNoneMatch = !string.IsNullOrEmpty(opts.IfNoneMatchETag);
+         var hasIfMatch = !string.IsNullOrEmpty(opts.IfMatchETag);
+         var hasIfNoneMatch = !string.IsNullOrEmpty(opts.IfNoneMatchETag);
 
-      if (hasIfMatch && !StorageHeaderSanitizer.ETagMatches(opts.IfMatchETag, metadata.ETag, strongComparison: true))
-      {
-         return new(StorageError.PreconditionFailed("If-Match ETag did not match.", Name, key.Value));
-      }
-
-      var (datePrecondFailed, dateNotModified) = StorageHeaderSanitizer.EvaluateConditionalDates(
-         metadata.LastModifiedUtc,
-         opts.IfUnmodifiedSince,
-         opts.IfModifiedSince,
-         hasIfMatch,
-         hasIfNoneMatch);
-
-      if (datePrecondFailed)
-      {
-         return new(StorageError.PreconditionFailed("If-Unmodified-Since precondition failed.", Name, key.Value));
-      }
-
-      if (hasIfNoneMatch && StorageHeaderSanitizer.ETagMatches(opts.IfNoneMatchETag, metadata.ETag))
-      {
-         return new(BlobReadResult.CreateNotModified(metadata));
-      }
-
-      if (dateNotModified)
-      {
-         return new(BlobReadResult.CreateNotModified(metadata));
-      }
-
-      var rangeResult = StorageHeaderSanitizer.ResolveByteRange(
-         metadata.ContentLength,
-         opts.RangeStart,
-         opts.RangeLength,
-         Name,
-         key.Value,
-         opts.SuffixLength);
-
-      if (rangeResult.Failed)
-      {
-         return new(rangeResult.Error);
-      }
-
-      var (start, end, length) = rangeResult.Success;
-      var isPartial = opts.RangeStart is not null || opts.RangeLength is not null || opts.SuffixLength is not null;
-
-      try
-      {
-         var readBufferSize = (int)Math.Clamp(length, 4096, 65536);
-         var fs = new FileStream(
-            dataPath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read | FileShare.Delete,
-            readBufferSize,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-
-         if (start > 0)
+         if (hasIfMatch && !StorageHeaderSanitizer.ETagMatches(opts.IfMatchETag, metadata.ETag, strongComparison: true))
          {
-            fs.Seek(start, SeekOrigin.Begin);
+            return new(StorageError.PreconditionFailed("If-Match ETag did not match.", Name, key.Value));
          }
 
-         Stream resultStream = isPartial ? new BoundedReadStream(fs, length, leaveOpen: false) : fs;
-         return new(new BlobReadResult(metadata, resultStream, isPartial, start, end, metadata.ContentLength));
-      }
-      catch (FileNotFoundException)
-      {
-         return new(StorageError.NotFound($"Blob '{key.Value}' was concurrently deleted.", Name, key.Value));
-      }
-      catch (Exception ex)
-      {
-         return new(StorageError.BackendUnavailable("Failed to open blob file on disk.", Name, key.Value, ex));
+         var (datePrecondFailed, dateNotModified) = StorageHeaderSanitizer.EvaluateConditionalDates(
+            metadata.LastModifiedUtc,
+            opts.IfUnmodifiedSince,
+            opts.IfModifiedSince,
+            hasIfMatch,
+            hasIfNoneMatch);
+
+         if (datePrecondFailed)
+         {
+            return new(StorageError.PreconditionFailed("If-Unmodified-Since precondition failed.", Name, key.Value));
+         }
+
+         if (hasIfNoneMatch && StorageHeaderSanitizer.ETagMatches(opts.IfNoneMatchETag, metadata.ETag))
+         {
+            return new(BlobReadResult.CreateNotModified(metadata));
+         }
+
+         if (dateNotModified)
+         {
+            return new(BlobReadResult.CreateNotModified(metadata));
+         }
+
+         var rangeResult = StorageHeaderSanitizer.ResolveByteRange(
+            metadata.ContentLength,
+            opts.RangeStart,
+            opts.RangeLength,
+            Name,
+            key.Value,
+            opts.SuffixLength);
+
+         if (rangeResult.Failed)
+         {
+            return new(rangeResult.Error);
+         }
+
+         var (start, end, length) = rangeResult.Success;
+         var isPartial = opts.RangeStart is not null || opts.RangeLength is not null || opts.SuffixLength is not null;
+
+         try
+         {
+            var readBufferSize = (int)Math.Clamp(length, 4096, 65536);
+            fs = new FileStream(
+               dataPath,
+               FileMode.Open,
+               FileAccess.Read,
+               FileShare.Read | FileShare.Delete,
+               readBufferSize,
+               FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+            if (start > 0)
+            {
+               fs.Seek(start, SeekOrigin.Begin);
+            }
+
+            Stream resultStream = isPartial ? new BoundedReadStream(fs, length, leaveOpen: false) : fs;
+            var ownedResult = new BlobReadResult(metadata, resultStream, isPartial, start, end, metadata.ContentLength);
+            fs = null;
+            return new(ownedResult);
+         }
+         catch (FileNotFoundException)
+         {
+            fs?.Dispose();
+            return new(StorageError.NotFound($"Blob '{key.Value}' was concurrently deleted.", Name, key.Value));
+         }
+         catch (Exception ex)
+         {
+            fs?.Dispose();
+            return new(StorageError.BackendUnavailable("Failed to open blob file on disk.", Name, key.Value, ex));
+         }
       }
    }
 
@@ -488,6 +499,11 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
 
       var normalizedPrefix = prefix ?? string.Empty;
       var deleted = 0;
+
+      if (!Directory.Exists(_objectsDirectory))
+      {
+         return new(0);
+      }
 
       foreach (var metaPath in Directory.EnumerateFiles(_objectsDirectory, "*.meta", SearchOption.AllDirectories))
       {
@@ -640,11 +656,24 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
          return new(StorageError.NotFound($"Source blob '{sourceKey.Value}' was not found.", Name, sourceKey.Value));
       }
 
+      var hadRawDst = TryReadMetadataRaw(dstMetaPath, out _, out var rawOldDstDataFile);
       var dstExists = TryReadActiveMetadata(dstMetaPath, out _, out var oldDstDataFile);
 
       if (!overwrite && dstExists)
       {
          return new(StorageError.AlreadyExists($"Destination blob '{destinationKey.Value}' already exists.", Name, destinationKey.Value));
+      }
+
+      if (!IsSafeDataFileName(srcDataFile))
+      {
+         return new(StorageError.BackendUnavailable($"Source blob metadata for '{sourceKey.Value}' references an invalid file name.", Name, sourceKey.Value));
+      }
+
+      var srcDataFullPath = Path.Combine(srcShard, srcDataFile);
+
+      if (IsReparsePoint(srcDataFullPath))
+      {
+         return new(StorageError.NotFound($"Source blob '{sourceKey.Value}' was not found.", Name, sourceKey.Value));
       }
 
       if (sourceKey == destinationKey)
@@ -678,8 +707,9 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
 
       try
       {
-         File.Copy(Path.Combine(srcShard, srcDataFile), dstTempData, overwrite: true);
-         File.Move(dstTempData, dstFinalData, overwrite: true);
+         File.Copy(srcDataFullPath, dstTempData, overwrite: true);
+         File.SetLastWriteTimeUtc(dstTempData, DateTime.UtcNow);
+         MoveFileWithRetry(dstTempData, dstFinalData);
 
          var now = _timeProvider.GetUtcNow();
          var dstMeta = srcMeta with
@@ -692,9 +722,13 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
 
          await WriteMetadataAtomicAsync(dstTempMeta, dstMetaPath, dstMeta, dstDataFile, ct).ConfigureAwait(false);
 
-         if (dstExists && !string.Equals(oldDstDataFile, dstDataFile, StringComparison.Ordinal))
+         var cleanupOldFile = dstExists ? oldDstDataFile : hadRawDst ? rawOldDstDataFile : string.Empty;
+
+         if (!string.IsNullOrEmpty(cleanupOldFile)
+            && IsSafeDataFileName(cleanupOldFile)
+            && !string.Equals(cleanupOldFile, dstDataFile, StringComparison.Ordinal))
          {
-            TryDeleteFile(Path.Combine(dstShard, oldDstDataFile));
+            TryDeleteFile(Path.Combine(dstShard, cleanupOldFile));
          }
 
          return new(dstMeta);
@@ -821,6 +855,7 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
       Directory.CreateDirectory(sessionDir);
 
       var now = _timeProvider.GetUtcNow();
+      var explicitContentType = string.IsNullOrWhiteSpace(opts.ContentType) ? string.Empty : opts.ContentType;
       var contentType = opts.ContentType ?? MagicMimeInspector.GetMimeTypeForExtension(key.AsSpan());
       var session = new MultipartUploadSession(uploadId, Name, key, contentType, now, now.AddHours(24));
 
@@ -829,7 +864,7 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
          Key = key,
          StoreName = Name,
          ContentLength = opts.MaxBytes ?? 0,
-         ContentType = contentType,
+         ContentType = explicitContentType,
          ETag = opts.IfMatchETag ?? "\"pending\"",
          Sha256Hex = opts.ExpectedSha256Hex,
          CreatedAtUtc = now,
@@ -851,8 +886,20 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
          markerFlag = $"{markerFlag}|{string.Join(',', opts.AllowedMimeTypes)}";
       }
 
-      var bytes = LocalDiskMetadataSerializer.Serialize(markerMeta, markerFlag);
-      await File.WriteAllBytesAsync(Path.Combine(sessionDir, "session.meta"), bytes, ct).ConfigureAwait(false);
+      var sessionMetaPath = Path.Combine(sessionDir, "session.meta");
+      var tempSessionMetaPath = Path.Combine(sessionDir, $"session.{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(4))}.tmp");
+
+      try
+      {
+         await WriteMetadataAtomicAsync(tempSessionMetaPath, sessionMetaPath, markerMeta, markerFlag, ct).ConfigureAwait(false);
+      }
+      catch (InvalidOperationException ex)
+      {
+         TryDeleteFile(tempSessionMetaPath);
+         TryDeleteDirectory(sessionDir);
+         return new(StorageError.InvalidArgument(ex.Message, Name, key.Value));
+      }
+
       return new(session);
    }
 
@@ -887,6 +934,7 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
 
       if (sessionMeta.CreatedAtUtc.AddHours(24) <= _timeProvider.GetUtcNow())
       {
+         using var expiredLock = await _multipartLocks.AcquireAsync($"mp:{uploadId}", ct).ConfigureAwait(false);
          TryDeleteDirectory(sessionDir);
          return new(StorageError.NotFound($"Multipart upload '{uploadId}' has expired.", Name, key.Value));
       }
@@ -947,7 +995,7 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
 
          await File.WriteAllTextAsync(tempEtagPath, shaHex, ct).ConfigureAwait(false);
 
-         using var uploadLock = await _locks.AcquireAsync($"mp:{uploadId}", ct).ConfigureAwait(false);
+         using var uploadLock = await _multipartLocks.AcquireAsync($"mp:{uploadId}", ct).ConfigureAwait(false);
 
          if (!Directory.Exists(sessionDir))
          {
@@ -956,8 +1004,8 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
             return new(StorageError.NotFound($"Multipart upload '{uploadId}' was aborted or completed.", Name, key.Value));
          }
 
-         File.Move(tempPath, partPath, overwrite: true);
-         File.Move(tempEtagPath, $"{partPath}.etag", overwrite: true);
+         MoveFileWithRetry(tempPath, partPath);
+         MoveFileWithRetry(tempEtagPath, $"{partPath}.etag");
 
          return new(new MultipartPartInfo(partNumber, etag, size, shaHex));
       }
@@ -1008,7 +1056,7 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
 
       ordered.Sort(static (a, b) => a.PartNumber.CompareTo(b.PartNumber));
 
-      using var uploadLock = await _locks.AcquireAsync($"mp:{uploadId}", ct).ConfigureAwait(false);
+      using var uploadLock = await _multipartLocks.AcquireAsync($"mp:{uploadId}", ct).ConfigureAwait(false);
       var sessionDir = GetSafeMultipartDirectory(uploadId);
       var sessionMetaPath = Path.Combine(sessionDir, "session.meta");
 
@@ -1098,7 +1146,7 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
 
          var putOptions = new BlobPutOptions
          {
-            ContentType = sessionMeta.ContentType,
+            ContentType = string.IsNullOrWhiteSpace(sessionMeta.ContentType) ? null : sessionMeta.ContentType,
             ExpectedSha256Hex = sessionMeta.Sha256Hex,
             WriteMode = writeMode,
             IfMatchETag = writeMode == BlobWriteMode.IfMatch ? sessionMeta.ETag : null,
@@ -1149,7 +1197,7 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
          return new(StorageError.InvalidArgument("Invalid multipart upload identifier.", Name, key.Value));
       }
 
-      using var uploadLock = await _locks.AcquireAsync($"mp:{uploadId}", ct).ConfigureAwait(false);
+      using var uploadLock = await _multipartLocks.AcquireAsync($"mp:{uploadId}", ct).ConfigureAwait(false);
       var sessionDir = GetSafeMultipartDirectory(uploadId);
       var sessionMetaPath = Path.Combine(sessionDir, "session.meta");
 
@@ -1267,7 +1315,18 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
             if (TryReadMetadataRaw(sessionMetaPath, out var sessMeta, out _)
                && sessMeta.CreatedAtUtc.AddHours(24) <= now)
             {
-               TryDeleteDirectory(sessionDir);
+               var dirUploadId = Path.GetFileName(sessionDir);
+
+               if (IsSafeHexId(dirUploadId))
+               {
+                  using var sweepMpLock = await _multipartLocks.AcquireAsync($"mp:{dirUploadId}", ct).ConfigureAwait(false);
+
+                  if (TryReadMetadataRaw(sessionMetaPath, out var recheckMeta, out _)
+                     && recheckMeta.CreatedAtUtc.AddHours(24) <= now)
+                  {
+                     TryDeleteDirectory(sessionDir);
+                  }
+               }
             }
          }
       }
@@ -1286,6 +1345,7 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
 
       _disposed = true;
       _locks.Dispose();
+      _multipartLocks.Dispose();
    }
 
    private string GetShardDirectory(string keyHashHex)
@@ -1314,7 +1374,7 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
       metadata = null;
       dataFileName = string.Empty;
 
-      if (!File.Exists(metaPath))
+      if (!File.Exists(metaPath) || IsReparsePoint(metaPath))
       {
          return false;
       }
@@ -1429,6 +1489,34 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
          }
 
          TryDeleteFile(file);
+      }
+   }
+
+   private static bool IsSafeDataFileName(string fileName)
+   {
+      if (string.IsNullOrEmpty(fileName) || Path.IsPathRooted(fileName))
+      {
+         return false;
+      }
+
+      if (fileName.Contains('/') || fileName.Contains('\\') || fileName.Contains(':') || fileName.Contains("..", StringComparison.Ordinal))
+      {
+         return false;
+      }
+
+      return true;
+   }
+
+   private static bool IsReparsePoint(string path)
+   {
+      try
+      {
+         return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+      }
+      catch
+      {
+         // ignored
+         return false;
       }
    }
 

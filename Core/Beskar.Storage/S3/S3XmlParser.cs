@@ -154,7 +154,7 @@ internal static class S3XmlParser
    public static string? ParseCompleteMultipartETag(string xml)
       => ReadSingleElementText(xml, "ETag");
 
-   public static int CountDeleteErrors(string xml)
+   public static int CountDeleteErrors(string xml, int fallbackErrorCount = 1)
    {
       if (string.IsNullOrWhiteSpace(xml))
       {
@@ -180,7 +180,7 @@ internal static class S3XmlParser
       catch
       {
          // ignored
-         return 0;
+         return fallbackErrorCount;
       }
    }
 
@@ -195,30 +195,53 @@ internal static class S3XmlParser
       {
          using var stringReader = new StringReader(xml);
          using var reader = XmlReader.Create(stringReader, ReaderSettings);
+         var inError = false;
          string? code = null;
          string? message = null;
          string? leaf = null;
+         StringBuilder? leafBuilder = null;
 
          while (reader.Read())
          {
             if (reader.NodeType == XmlNodeType.Element)
             {
+               if (reader.LocalName == "Error")
+               {
+                  inError = true;
+               }
+
                leaf = reader.IsEmptyElement ? null : reader.LocalName;
+               leafBuilder = null;
             }
             else if (reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA)
             {
-               if (leaf == "Code")
+               if (inError && (leaf == "Code" || leaf == "Message"))
                {
-                  code = reader.Value;
-               }
-               else if (leaf == "Message")
-               {
-                  message = reader.Value;
+                  leafBuilder ??= new StringBuilder();
+                  leafBuilder.Append(reader.Value);
                }
             }
             else if (reader.NodeType == XmlNodeType.EndElement)
             {
+               if (inError && leafBuilder is not null)
+               {
+                  if (leaf == "Code")
+                  {
+                     code = leafBuilder.ToString();
+                  }
+                  else if (leaf == "Message")
+                  {
+                     message = leafBuilder.ToString();
+                  }
+               }
+
+               if (reader.LocalName == "Error")
+               {
+                  inError = false;
+               }
+
                leaf = null;
+               leafBuilder = null;
             }
          }
 
@@ -271,20 +294,29 @@ internal static class S3XmlParser
       using var stringReader = new StringReader(xml);
       using var reader = XmlReader.Create(stringReader, ReaderSettings);
       string? leaf = null;
+      StringBuilder? sb = null;
 
       while (reader.Read())
       {
          if (reader.NodeType == XmlNodeType.Element)
          {
             leaf = reader.IsEmptyElement ? null : reader.LocalName;
+            sb = null;
          }
          else if (reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA && leaf == localName)
          {
-            return reader.Value;
+            sb ??= new StringBuilder();
+            sb.Append(reader.Value);
          }
          else if (reader.NodeType == XmlNodeType.EndElement)
          {
+            if (leaf == localName && sb is not null)
+            {
+               return sb.ToString();
+            }
+
             leaf = null;
+            sb = null;
          }
       }
 
