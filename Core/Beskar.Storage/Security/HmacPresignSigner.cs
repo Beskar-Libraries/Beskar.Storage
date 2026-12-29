@@ -36,6 +36,18 @@ public sealed class HmacPresignSigner : IBlobPresignSigner, IDisposable
       ArgumentNullException.ThrowIfNull(options.BaseUri);
       ArgumentException.ThrowIfNullOrWhiteSpace(options.ActiveKeyId);
 
+      if (!options.BaseUri.IsAbsoluteUri
+         || (!string.Equals(options.BaseUri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(options.BaseUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
+      {
+         throw new ArgumentException("Presign BaseUri must be an absolute HTTP or HTTPS URI.", nameof(options));
+      }
+
+      if (!string.IsNullOrEmpty(options.BaseUri.Query) || !string.IsNullOrEmpty(options.BaseUri.Fragment))
+      {
+         throw new ArgumentException("Presign BaseUri must not contain a query string or fragment.", nameof(options));
+      }
+
       if (options.Keys is null || options.Keys.Count == 0)
       {
          throw new ArgumentException("At least one presign key must be configured.", nameof(options));
@@ -48,15 +60,29 @@ public sealed class HmacPresignSigner : IBlobPresignSigner, IDisposable
       _timeProvider = options.TimeProvider ?? TimeProvider.System;
       _keys = new Dictionary<string, PresignKeyMaterial>(options.Keys.Count, StringComparer.Ordinal);
 
-      foreach (var key in options.Keys)
+      try
       {
-         _keys[key.KeyId] = key.Clone();
-      }
+         foreach (var key in options.Keys)
+         {
+            ArgumentNullException.ThrowIfNull(key);
 
-      if (!_keys.ContainsKey(_activeKeyId))
+            if (_keys.ContainsKey(key.KeyId))
+            {
+               throw new ArgumentException($"Duplicate presign key identifier '{key.KeyId}'.", nameof(options));
+            }
+
+            _keys.Add(key.KeyId, key.Clone());
+         }
+
+         if (!_keys.ContainsKey(_activeKeyId))
+         {
+            throw new ArgumentException($"Active presign key '{_activeKeyId}' was not found in Keys.", nameof(options));
+         }
+      }
+      catch
       {
          Dispose();
-         throw new ArgumentException($"Active presign key '{_activeKeyId}' was not found in Keys.", nameof(options));
+         throw;
       }
    }
 
@@ -78,16 +104,21 @@ public sealed class HmacPresignSigner : IBlobPresignSigner, IDisposable
          return new(StorageError.InvalidKey("Blob key must not be empty."));
       }
 
+      if (!Enum.IsDefined(request.Method))
+      {
+         return new(StorageError.InvalidArgument("Unsupported presign HTTP method."));
+      }
+
       if (request.ExpiresIn <= TimeSpan.Zero || request.ExpiresIn > _maxLifetime)
       {
          return new(StorageError.InvalidArgument(
             $"Presigned URL lifetime must be between 1ms and {_maxLifetime.TotalSeconds.ToString(CultureInfo.InvariantCulture)}s."));
       }
 
-      if (!StorageHeaderSanitizer.IsSafeOptionalHeaderValue(request.ContentType)
+      if (!StorageHeaderSanitizer.IsSafeOptionalContentType(request.ContentType)
          || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(request.ContentDisposition))
       {
-         return new(StorageError.InvalidArgument("Header values bound to a presigned URL must not contain CR or LF characters."));
+         return new(StorageError.InvalidArgument("Header values bound to a presigned URL must be valid and header-safe."));
       }
 
       if (request.MaxContentLength is <= 0)
@@ -96,6 +127,12 @@ public sealed class HmacPresignSigner : IBlobPresignSigner, IDisposable
       }
 
       var now = _timeProvider.GetUtcNow();
+
+      if (request.ExpiresIn > DateTimeOffset.MaxValue - now)
+      {
+         return new(StorageError.InvalidArgument("Presigned URL expiry overflows DateTimeOffset range."));
+      }
+
       var expiresAt = now + request.ExpiresIn;
       var expMs = expiresAt.ToUnixTimeMilliseconds();
       var keyMaterial = _keys[_activeKeyId];
@@ -191,6 +228,28 @@ public sealed class HmacPresignSigner : IBlobPresignSigner, IDisposable
       ObjectDisposedException.ThrowIf(_disposed, this);
       ArgumentNullException.ThrowIfNull(queryParameters);
 
+      if (key.IsEmpty)
+      {
+         return new(StorageError.InvalidKey("Blob key must not be empty.", storeName));
+      }
+
+      var storeValidation = StoreName.TryCreate(storeName);
+
+      if (storeValidation.Failed)
+      {
+         return new(storeValidation.Error);
+      }
+
+      if (!Enum.IsDefined(method))
+      {
+         return new(StorageError.InvalidArgument("Unsupported presign HTTP method.", storeName, key.Value));
+      }
+
+      if (requestContentLength is < 0)
+      {
+         return new(StorageError.InvalidArgument("Request content length must not be negative.", storeName, key.Value));
+      }
+
       if (!queryParameters.TryGetValue("v", out var version) || !string.Equals(version, VersionValue, StringComparison.Ordinal))
       {
          return new(StorageError.SignatureInvalid("Missing or unsupported presign version.", storeName, key.Value));
@@ -202,13 +261,13 @@ public sealed class HmacPresignSigner : IBlobPresignSigner, IDisposable
       }
 
       if (!queryParameters.TryGetValue("m", out var methodText)
-         || !string.Equals(methodText, method.ToFastString(), StringComparison.OrdinalIgnoreCase))
+         || !string.Equals(methodText, FormatUpperMethod(method), StringComparison.OrdinalIgnoreCase))
       {
          return new(StorageError.SignatureInvalid("HTTP method does not match signed presign method.", storeName, key.Value));
       }
 
       if (!queryParameters.TryGetValue("exp", out var expText)
-         || !long.TryParse(expText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var expMs))
+         || !long.TryParse(expText, NumberStyles.None, CultureInfo.InvariantCulture, out var expMs))
       {
          return new(StorageError.SignatureInvalid("Missing or malformed expiry timestamp.", storeName, key.Value));
       }
@@ -225,7 +284,7 @@ public sealed class HmacPresignSigner : IBlobPresignSigner, IDisposable
 
       if (queryParameters.TryGetValue("max", out var maxText))
       {
-         if (!long.TryParse(maxText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedMax) || parsedMax <= 0)
+         if (!long.TryParse(maxText, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedMax) || parsedMax <= 0)
          {
             return new(StorageError.SignatureInvalid("Malformed max length parameter.", storeName, key.Value));
          }
@@ -274,7 +333,7 @@ public sealed class HmacPresignSigner : IBlobPresignSigner, IDisposable
          if (!string.Equals(normalizedActual, normalizedSigned, StringComparison.OrdinalIgnoreCase))
          {
             return new(StorageError.MimeMismatch(
-               $"Upload Content-Type '{requestContentType}' does not match presigned Content-Type '{signedContentType}'.",
+               "Upload Content-Type does not match presigned Content-Type.",
                storeName,
                key.Value));
          }

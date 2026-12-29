@@ -84,6 +84,12 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
       }
 
       var opts = options ?? BlobPutOptions.Default;
+
+      if (opts.MaxBytes is <= 0)
+      {
+         return new(StorageError.InvalidArgument("MaxBytes must be greater than zero.", Name, key.Value));
+      }
+
       var maxBytes = Math.Min(opts.MaxBytes ?? _options.MaxBlobBytes, _options.MaxBlobBytes);
 
       var writer = new ArrayBufferWriter<byte>(4096);
@@ -141,6 +147,12 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
    {
       ct.ThrowIfCancellationRequested();
 
+      if (key.IsEmpty)
+      {
+         return ValueTask.FromResult(new Result<BlobReadResult, StorageError>(
+            StorageError.InvalidKey("Blob key must not be empty.", Name)));
+      }
+
       var opts = options ?? BlobReadOptions.Default;
       StoredEntry? entry;
 
@@ -164,12 +176,6 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
             StorageError.PreconditionFailed("If-Match ETag did not match.", Name, key.Value)));
       }
 
-      if (hasIfNoneMatch && StorageHeaderSanitizer.ETagMatches(opts.IfNoneMatchETag, entry.Metadata.ETag))
-      {
-         return ValueTask.FromResult(new Result<BlobReadResult, StorageError>(
-            BlobReadResult.CreateNotModified(entry.Metadata)));
-      }
-
       var (datePrecondFailed, dateNotModified) = StorageHeaderSanitizer.EvaluateConditionalDates(
          entry.Metadata.LastModifiedUtc,
          opts.IfUnmodifiedSince,
@@ -181,6 +187,12 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
       {
          return ValueTask.FromResult(new Result<BlobReadResult, StorageError>(
             StorageError.PreconditionFailed("If-Unmodified-Since precondition failed.", Name, key.Value)));
+      }
+
+      if (hasIfNoneMatch && StorageHeaderSanitizer.ETagMatches(opts.IfNoneMatchETag, entry.Metadata.ETag))
+      {
+         return ValueTask.FromResult(new Result<BlobReadResult, StorageError>(
+            BlobReadResult.CreateNotModified(entry.Metadata)));
       }
 
       if (dateNotModified)
@@ -215,6 +227,12 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
    {
       ct.ThrowIfCancellationRequested();
 
+      if (key.IsEmpty)
+      {
+         return ValueTask.FromResult(new Result<BlobMetadata, StorageError>(
+            StorageError.InvalidKey("Blob key must not be empty.", Name)));
+      }
+
       lock (_sync)
       {
          var entry = GetNonExpiredUnderLock(key.Value);
@@ -234,6 +252,12 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
    {
       ct.ThrowIfCancellationRequested();
 
+      if (key.IsEmpty)
+      {
+         return ValueTask.FromResult(new Result<bool, StorageError>(
+            StorageError.InvalidKey("Blob key must not be empty.", Name)));
+      }
+
       lock (_sync)
       {
          return ValueTask.FromResult(new Result<bool, StorageError>(GetNonExpiredUnderLock(key.Value) is not null));
@@ -244,6 +268,12 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
    public ValueTask<Result<bool, StorageError>> DeleteAsync(BlobKey key, string? ifMatchETag = null, CancellationToken ct = default)
    {
       ct.ThrowIfCancellationRequested();
+
+      if (key.IsEmpty)
+      {
+         return ValueTask.FromResult(new Result<bool, StorageError>(
+            StorageError.InvalidKey("Blob key must not be empty.", Name)));
+      }
 
       lock (_sync)
       {
@@ -424,8 +454,13 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
 
          if (_totalBytes + deltaBytes > _options.MaxTotalBytes || _entries.Count + countDelta > _options.MaxBlobCount)
          {
-            return ValueTask.FromResult(new Result<BlobMetadata, StorageError>(
-               StorageError.QuotaExceeded("In-memory store quota exceeded.", Name, destinationKey.Value)));
+            PurgeExpiredUnderLock();
+
+            if (_totalBytes + deltaBytes > _options.MaxTotalBytes || _entries.Count + countDelta > _options.MaxBlobCount)
+            {
+               return ValueTask.FromResult(new Result<BlobMetadata, StorageError>(
+                  StorageError.QuotaExceeded("In-memory store quota exceeded.", Name, destinationKey.Value)));
+            }
          }
 
          var now = _timeProvider.GetUtcNow();
@@ -500,6 +535,21 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
       }
 
       var opts = options ?? BlobPutOptions.Default;
+
+      if (opts.MaxBytes is <= 0)
+      {
+         return ValueTask.FromResult(new Result<MultipartUploadSession, StorageError>(
+            StorageError.InvalidArgument("MaxBytes must be greater than zero.", Name, key.Value)));
+      }
+
+      if (!StorageHeaderSanitizer.IsSafeOptionalContentType(opts.ContentType)
+         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.CacheControl)
+         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.ContentDisposition))
+      {
+         return ValueTask.FromResult(new Result<MultipartUploadSession, StorageError>(
+            StorageError.InvalidArgument("HTTP headers must be valid and header-safe.", Name, key.Value)));
+      }
+
       var uploadId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
       var now = _timeProvider.GetUtcNow();
       var session = new MultipartUploadSession(
@@ -528,12 +578,18 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
    {
       ArgumentNullException.ThrowIfNull(content);
 
-      if (partNumber is < 1 or > 10_000)
+      if (key.IsEmpty)
       {
-         return new(StorageError.InvalidArgument("Part number must be between 1 and 10000.", Name, key.Value));
+         return new(StorageError.InvalidKey("Blob key must not be empty.", Name));
+      }
+
+      if (string.IsNullOrWhiteSpace(uploadId) || partNumber is < 1 or > 10_000)
+      {
+         return new(StorageError.InvalidArgument("Invalid multipart upload identifier or part number.", Name, key.Value));
       }
 
       var now = _timeProvider.GetUtcNow();
+      long effectiveMaxPartBytes;
 
       lock (_sync)
       {
@@ -547,6 +603,13 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
             _uploads.Remove(uploadId);
             return new(StorageError.NotFound($"Multipart upload '{uploadId}' has expired.", Name, key.Value));
          }
+
+         if (existingState.IsCompleting)
+         {
+            return new(StorageError.Conflict($"Multipart upload '{uploadId}' is already completing.", Name, key.Value));
+         }
+
+         effectiveMaxPartBytes = Math.Min(existingState.Options.MaxBytes ?? _options.MaxBlobBytes, _options.MaxBlobBytes);
       }
 
       var writer = new ArrayBufferWriter<byte>(4096);
@@ -564,10 +627,10 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
 
          totalRead += read;
 
-         if (totalRead > _options.MaxBlobBytes)
+         if (totalRead > effectiveMaxPartBytes)
          {
             return new(StorageError.PayloadTooLarge(
-               $"Multipart part exceeds maximum blob size of {_options.MaxBlobBytes.ToString(CultureInfo.InvariantCulture)} bytes.",
+               $"Multipart part exceeds maximum blob size of {effectiveMaxPartBytes.ToString(CultureInfo.InvariantCulture)} bytes.",
                Name,
                key.Value));
          }
@@ -596,6 +659,25 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
             return new(StorageError.NotFound($"Multipart upload '{uploadId}' has expired.", Name, key.Value));
          }
 
+         if (state.IsCompleting)
+         {
+            return new(StorageError.Conflict($"Multipart upload '{uploadId}' is already completing.", Name, key.Value));
+         }
+
+         var existingPartLen = state.Parts.TryGetValue(partNumber, out var oldPart) ? oldPart.Data.Length : 0;
+         var stagedBytes = ComputeStagedMultipartBytesUnderLock();
+
+         if (_totalBytes + stagedBytes - existingPartLen + bytes.Length > _options.MaxTotalBytes)
+         {
+            PurgeExpiredUnderLock();
+            stagedBytes = ComputeStagedMultipartBytesUnderLock();
+
+            if (_totalBytes + stagedBytes - existingPartLen + bytes.Length > _options.MaxTotalBytes)
+            {
+               return new(StorageError.QuotaExceeded("In-memory store capacity quota exceeded by multipart upload.", Name, key.Value));
+            }
+         }
+
          state.Parts[partNumber] = (bytes, etag, shaHex);
       }
 
@@ -611,13 +693,36 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
    {
       ct.ThrowIfCancellationRequested();
 
-      if (parts is null || parts.Count == 0)
+      if (key.IsEmpty)
+      {
+         return ValueTask.FromResult(new Result<BlobMetadata, StorageError>(
+            StorageError.InvalidKey("Blob key must not be empty.", Name)));
+      }
+
+      if (string.IsNullOrWhiteSpace(uploadId) || parts is null || parts.Count == 0)
       {
          return ValueTask.FromResult(new Result<BlobMetadata, StorageError>(
             StorageError.InvalidArgument("At least one part is required to complete a multipart upload.", Name, key.Value)));
       }
 
+      var ordered = new List<MultipartPartInfo>(parts.Count);
+
+      for (var i = 0; i < parts.Count; i++)
+      {
+         if (parts[i] is null)
+         {
+            return ValueTask.FromResult(new Result<BlobMetadata, StorageError>(
+               StorageError.InvalidArgument("Multipart part entries must not be null.", Name, key.Value)));
+         }
+
+         ordered.Add(parts[i]);
+      }
+
+      ordered.Sort(static (a, b) => a.PartNumber.CompareTo(b.PartNumber));
+
       MultipartSessionState? state;
+      List<byte[]> partBuffers;
+      long totalLength = 0;
 
       lock (_sync)
       {
@@ -633,66 +738,89 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
             return ValueTask.FromResult(new Result<BlobMetadata, StorageError>(
                StorageError.NotFound($"Multipart upload '{uploadId}' has expired.", Name, key.Value)));
          }
-      }
 
-      var ordered = new List<MultipartPartInfo>(parts);
-      ordered.Sort(static (a, b) => a.PartNumber.CompareTo(b.PartNumber));
-
-      var seenPartNumbers = new HashSet<int>();
-      long totalLength = 0;
-
-      for (var i = 0; i < ordered.Count; i++)
-      {
-         var part = ordered[i];
-
-         if (!seenPartNumbers.Add(part.PartNumber))
+         if (state.IsCompleting)
          {
             return ValueTask.FromResult(new Result<BlobMetadata, StorageError>(
-               StorageError.InvalidArgument($"Duplicate multipart part number {part.PartNumber.ToString(CultureInfo.InvariantCulture)}.", Name, key.Value)));
+               StorageError.Conflict($"Multipart upload '{uploadId}' is already completing.", Name, key.Value)));
          }
 
-         if (!state.Parts.TryGetValue(part.PartNumber, out var storedPart))
+         var effectiveMax = Math.Min(state.Options.MaxBytes ?? _options.MaxBlobBytes, _options.MaxBlobBytes);
+         var seenPartNumbers = new HashSet<int>();
+         partBuffers = new List<byte[]>(ordered.Count);
+
+         for (var i = 0; i < ordered.Count; i++)
          {
-            return ValueTask.FromResult(new Result<BlobMetadata, StorageError>(
-               StorageError.NotFound($"Part {part.PartNumber.ToString(CultureInfo.InvariantCulture)} was not uploaded.", Name, key.Value)));
+            var part = ordered[i];
+
+            if (!seenPartNumbers.Add(part.PartNumber))
+            {
+               return ValueTask.FromResult(new Result<BlobMetadata, StorageError>(
+                  StorageError.InvalidArgument($"Duplicate multipart part number {part.PartNumber.ToString(CultureInfo.InvariantCulture)}.", Name, key.Value)));
+            }
+
+            if (!state.Parts.TryGetValue(part.PartNumber, out var storedPart))
+            {
+               return ValueTask.FromResult(new Result<BlobMetadata, StorageError>(
+                  StorageError.NotFound($"Part {part.PartNumber.ToString(CultureInfo.InvariantCulture)} was not uploaded.", Name, key.Value)));
+            }
+
+            if (!StorageHeaderSanitizer.ExactStrongETagEquals(part.ETag, storedPart.ETag))
+            {
+               return ValueTask.FromResult(new Result<BlobMetadata, StorageError>(
+                  StorageError.ChecksumMismatch($"Part {part.PartNumber.ToString(CultureInfo.InvariantCulture)} ETag mismatch.", Name, key.Value)));
+            }
+
+            totalLength += storedPart.Data.Length;
+
+            if (totalLength > effectiveMax)
+            {
+               return ValueTask.FromResult(new Result<BlobMetadata, StorageError>(
+                  StorageError.PayloadTooLarge("Assembled multipart payload exceeds maximum blob size.", Name, key.Value)));
+            }
+
+            partBuffers.Add(storedPart.Data);
          }
 
-         if (!StorageHeaderSanitizer.ETagMatches(part.ETag, storedPart.ETag))
+         state.IsCompleting = true;
+      }
+
+      try
+      {
+         var assembled = new byte[totalLength];
+         var offset = 0;
+
+         for (var i = 0; i < partBuffers.Count; i++)
          {
-            return ValueTask.FromResult(new Result<BlobMetadata, StorageError>(
-               StorageError.ChecksumMismatch($"Part {part.PartNumber.ToString(CultureInfo.InvariantCulture)} ETag mismatch.", Name, key.Value)));
+            partBuffers[i].CopyTo(assembled, offset);
+            offset += partBuffers[i].Length;
          }
 
-         totalLength += storedPart.Data.Length;
+         var putResult = PutBufferCore(key, assembled, state.Options);
+
+         lock (_sync)
+         {
+            if (putResult.IsSuccess)
+            {
+               _uploads.Remove(uploadId);
+            }
+            else
+            {
+               state.IsCompleting = false;
+            }
+         }
+
+         return ValueTask.FromResult(putResult);
       }
-
-      if (totalLength > _options.MaxBlobBytes)
-      {
-         return ValueTask.FromResult(new Result<BlobMetadata, StorageError>(
-            StorageError.PayloadTooLarge("Assembled multipart payload exceeds maximum blob size.", Name, key.Value)));
-      }
-
-      var assembled = new byte[totalLength];
-      var offset = 0;
-
-      for (var i = 0; i < ordered.Count; i++)
-      {
-         var data = state.Parts[ordered[i].PartNumber].Data;
-         data.CopyTo(assembled, offset);
-         offset += data.Length;
-      }
-
-      var putResult = PutBufferCore(key, assembled, state.Options);
-
-      if (putResult.IsSuccess)
+      catch
       {
          lock (_sync)
          {
-            _uploads.Remove(uploadId);
+            state.IsCompleting = false;
          }
-      }
 
-      return ValueTask.FromResult(putResult);
+         throw;
+      }
    }
 
    /// <inheritdoc />
@@ -700,10 +828,21 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
    {
       ct.ThrowIfCancellationRequested();
 
+      if (key.IsEmpty)
+      {
+         return ValueTask.FromResult(new VoidResult<StorageError>(StorageError.InvalidKey("Blob key must not be empty.", Name)));
+      }
+
       lock (_sync)
       {
-         if (_uploads.TryGetValue(uploadId, out var state) && state.Session.Key == key)
+         if (_uploads.TryGetValue(uploadId, out var state))
          {
+            if (state.Session.Key != key)
+            {
+               return ValueTask.FromResult(new VoidResult<StorageError>(
+                  StorageError.NotFound($"Multipart upload '{uploadId}' was not found.", Name, key.Value)));
+            }
+
             _uploads.Remove(uploadId);
          }
       }
@@ -729,6 +868,11 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
 
    private Result<BlobMetadata, StorageError> PutBufferCore(BlobKey key, ReadOnlySpan<byte> payload, BlobPutOptions opts)
    {
+      if (opts.MaxBytes is <= 0)
+      {
+         return new(StorageError.InvalidArgument("MaxBytes must be greater than zero.", Name, key.Value));
+      }
+
       var maxBytes = Math.Min(opts.MaxBytes ?? _options.MaxBlobBytes, _options.MaxBlobBytes);
 
       if (payload.Length > maxBytes)
@@ -739,10 +883,11 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
             key.Value));
       }
 
-      if (!StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.CacheControl)
+      if (!StorageHeaderSanitizer.IsSafeOptionalContentType(opts.ContentType)
+         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.CacheControl)
          || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.ContentDisposition))
       {
-         return new(StorageError.InvalidArgument("HTTP headers must not contain CR or LF characters.", Name, key.Value));
+         return new(StorageError.InvalidArgument("HTTP headers must be valid and header-safe.", Name, key.Value));
       }
 
       var headerSlice = payload.Length > MagicMimeInspector.RecommendedHeaderBytes
@@ -767,12 +912,20 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
          contentType = opts.ContentType ?? MagicMimeInspector.GetMimeTypeForExtension(key.AsSpan());
       }
 
+      if (!MimePolicy.IsAllowedByList(contentType, opts.AllowedMimeTypes))
+      {
+         return new(StorageError.DisallowedContentType(
+            $"Content type '{contentType}' is not permitted by upload allowlist.",
+            Name,
+            key.Value));
+      }
+
       Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
       SHA256.HashData(payload, digest);
       var etag = StorageHeaderSanitizer.FormatStrongETagFromSha256(digest, out var shaHex);
 
       if (!string.IsNullOrEmpty(opts.ExpectedSha256Hex)
-         && !string.Equals(opts.ExpectedSha256Hex.Trim(), shaHex, StringComparison.OrdinalIgnoreCase))
+         && !StorageHeaderSanitizer.FixedTimeHexEquals(opts.ExpectedSha256Hex.Trim(), shaHex))
       {
          return new(StorageError.ChecksumMismatch("Computed SHA-256 digest does not match ExpectedSha256Hex.", Name, key.Value));
       }
@@ -802,7 +955,12 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
 
          if (_totalBytes + deltaBytes > _options.MaxTotalBytes || _entries.Count + countDelta > _options.MaxBlobCount)
          {
-            return new(StorageError.QuotaExceeded("In-memory store capacity quota exceeded.", Name, key.Value));
+            PurgeExpiredUnderLock();
+
+            if (_totalBytes + deltaBytes > _options.MaxTotalBytes || _entries.Count + countDelta > _options.MaxBlobCount)
+            {
+               return new(StorageError.QuotaExceeded("In-memory store capacity quota exceeded.", Name, key.Value));
+            }
          }
 
          var meta = new BlobMetadata
@@ -905,6 +1063,21 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
       return new Dictionary<string, string>(source, StringComparer.Ordinal);
    }
 
+   private long ComputeStagedMultipartBytesUnderLock()
+   {
+      long staged = 0;
+
+      foreach (var session in _uploads.Values)
+      {
+         foreach (var part in session.Parts.Values)
+         {
+            staged += part.Data.Length;
+         }
+      }
+
+      return staged;
+   }
+
    private sealed record StoredEntry(byte[] Data, BlobMetadata Metadata);
 
    private sealed class MultipartSessionState(MultipartUploadSession session, BlobPutOptions options)
@@ -912,6 +1085,8 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
       public MultipartUploadSession Session { get; } = session;
 
       public BlobPutOptions Options { get; } = options;
+
+      public bool IsCompleting { get; set; }
 
       public Dictionary<int, (byte[] Data, string ETag, string Sha256Hex)> Parts { get; } = [];
    }

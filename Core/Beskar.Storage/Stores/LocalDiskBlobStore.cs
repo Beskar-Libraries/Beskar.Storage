@@ -105,10 +105,16 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
 
       var opts = options ?? BlobPutOptions.Default;
 
-      if (!StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.CacheControl)
+      if (opts.MaxBytes is <= 0)
+      {
+         return new(StorageError.InvalidArgument("MaxBytes must be greater than zero.", Name, key.Value));
+      }
+
+      if (!StorageHeaderSanitizer.IsSafeOptionalContentType(opts.ContentType)
+         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.CacheControl)
          || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.ContentDisposition))
       {
-         return new(StorageError.InvalidArgument("HTTP headers must not contain CR or LF characters.", Name, key.Value));
+         return new(StorageError.InvalidArgument("HTTP headers must be valid and header-safe.", Name, key.Value));
       }
 
       var maxBytes = Math.Min(opts.MaxBytes ?? _options.MaxBlobBytes, _options.MaxBlobBytes);
@@ -132,6 +138,14 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
          contentType = opts.ContentType ?? MagicMimeInspector.GetMimeTypeForExtension(key.AsSpan());
       }
 
+      if (!MimePolicy.IsAllowedByList(contentType, opts.AllowedMimeTypes))
+      {
+         return new(StorageError.DisallowedContentType(
+            $"Content type '{contentType}' is not permitted by upload allowlist.",
+            Name,
+            key.Value));
+      }
+
       var keyHash = key.ComputeSha256Hex();
       var shardDir = GetShardDirectory(keyHash);
       Directory.CreateDirectory(shardDir);
@@ -145,6 +159,7 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
 
       long totalWritten = 0;
       string shaHex;
+      var movedFinalData = false;
 
       try
       {
@@ -191,7 +206,7 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
          shaHex = Convert.ToHexStringLower(digest);
 
          if (!string.IsNullOrEmpty(opts.ExpectedSha256Hex)
-            && !string.Equals(opts.ExpectedSha256Hex.Trim(), shaHex, StringComparison.OrdinalIgnoreCase))
+            && !StorageHeaderSanitizer.FixedTimeHexEquals(opts.ExpectedSha256Hex.Trim(), shaHex))
          {
             TryDeleteFile(tempDataPath);
             return new(StorageError.ChecksumMismatch("Computed SHA-256 digest does not match ExpectedSha256Hex.", Name, key.Value));
@@ -244,6 +259,7 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
          };
 
          File.Move(tempDataPath, finalDataPath, overwrite: true);
+         movedFinalData = true;
          await WriteMetadataAtomicAsync(tempMetaPath, metaPath, metadata, dataFileName, ct).ConfigureAwait(false);
 
          if (hasAnyPrevious && !string.Equals(previousDataFile, dataFileName, StringComparison.Ordinal))
@@ -257,12 +273,24 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
       {
          TryDeleteFile(tempDataPath);
          TryDeleteFile(tempMetaPath);
+
+         if (movedFinalData)
+         {
+            TryDeleteFile(finalDataPath);
+         }
+
          throw;
       }
       catch (Exception ex)
       {
          TryDeleteFile(tempDataPath);
          TryDeleteFile(tempMetaPath);
+
+         if (movedFinalData)
+         {
+            TryDeleteFile(finalDataPath);
+         }
+
          return new(StorageError.BackendUnavailable("Local disk write failed.", Name, key.Value, ex));
       }
    }
@@ -288,6 +316,11 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
       CancellationToken ct = default)
    {
       ObjectDisposedException.ThrowIf(_disposed, this);
+
+      if (key.IsEmpty)
+      {
+         return new(StorageError.InvalidKey("Blob key must not be empty.", Name));
+      }
 
       var opts = options ?? BlobReadOptions.Default;
       var keyHash = key.ComputeSha256Hex();
@@ -320,11 +353,6 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
          return new(StorageError.PreconditionFailed("If-Match ETag did not match.", Name, key.Value));
       }
 
-      if (hasIfNoneMatch && StorageHeaderSanitizer.ETagMatches(opts.IfNoneMatchETag, metadata.ETag))
-      {
-         return new(BlobReadResult.CreateNotModified(metadata));
-      }
-
       var (datePrecondFailed, dateNotModified) = StorageHeaderSanitizer.EvaluateConditionalDates(
          metadata.LastModifiedUtc,
          opts.IfUnmodifiedSince,
@@ -335,6 +363,11 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
       if (datePrecondFailed)
       {
          return new(StorageError.PreconditionFailed("If-Unmodified-Since precondition failed.", Name, key.Value));
+      }
+
+      if (hasIfNoneMatch && StorageHeaderSanitizer.ETagMatches(opts.IfNoneMatchETag, metadata.ETag))
+      {
+         return new(BlobReadResult.CreateNotModified(metadata));
       }
 
       if (dateNotModified)
@@ -392,6 +425,11 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
    {
       ObjectDisposedException.ThrowIf(_disposed, this);
 
+      if (key.IsEmpty)
+      {
+         return new(StorageError.InvalidKey("Blob key must not be empty.", Name));
+      }
+
       var keyHash = key.ComputeSha256Hex();
       var metaPath = Path.Combine(GetShardDirectory(keyHash), $"{keyHash}.meta");
 
@@ -416,6 +454,11 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
    public async ValueTask<Result<bool, StorageError>> DeleteAsync(BlobKey key, string? ifMatchETag = null, CancellationToken ct = default)
    {
       ObjectDisposedException.ThrowIf(_disposed, this);
+
+      if (key.IsEmpty)
+      {
+         return new(StorageError.InvalidKey("Blob key must not be empty.", Name));
+      }
 
       var keyHash = key.ComputeSha256Hex();
       var shardDir = GetShardDirectory(keyHash);
@@ -656,10 +699,18 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
 
          return new(dstMeta);
       }
+      catch (OperationCanceledException)
+      {
+         TryDeleteFile(dstTempData);
+         TryDeleteFile(dstTempMeta);
+         TryDeleteFile(dstFinalData);
+         throw;
+      }
       catch (Exception ex)
       {
          TryDeleteFile(dstTempData);
          TryDeleteFile(dstTempMeta);
+         TryDeleteFile(dstFinalData);
          return new(StorageError.BackendUnavailable("Local disk copy failed.", Name, destinationKey.Value, ex));
       }
    }
@@ -722,7 +773,11 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
             BlobCountEstimate: count,
             UsedBytesEstimate: bytes));
       }
-      catch (Exception ex)
+      catch (OperationCanceledException) when (ct.IsCancellationRequested)
+      {
+         throw;
+      }
+      catch
       {
          return ValueTask.FromResult(new BlobStoreHealth(
             Name,
@@ -730,7 +785,7 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
             IsHealthy: false,
             Capabilities,
             _timeProvider.GetElapsedTime(start),
-            Message: ex.Message));
+            Message: "Local disk health probe failed."));
       }
    }
 
@@ -748,6 +803,19 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
       }
 
       var opts = options ?? BlobPutOptions.Default;
+
+      if (opts.MaxBytes is <= 0)
+      {
+         return new(StorageError.InvalidArgument("MaxBytes must be greater than zero.", Name, key.Value));
+      }
+
+      if (!StorageHeaderSanitizer.IsSafeOptionalContentType(opts.ContentType)
+         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.CacheControl)
+         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.ContentDisposition))
+      {
+         return new(StorageError.InvalidArgument("HTTP headers must be valid and header-safe.", Name, key.Value));
+      }
+
       var uploadId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
       var sessionDir = GetSafeMultipartDirectory(uploadId);
       Directory.CreateDirectory(sessionDir);
@@ -760,9 +828,10 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
       {
          Key = key,
          StoreName = Name,
-         ContentLength = 0,
+         ContentLength = opts.MaxBytes ?? 0,
          ContentType = contentType,
-         ETag = "\"pending\"",
+         ETag = opts.IfMatchETag ?? "\"pending\"",
+         Sha256Hex = opts.ExpectedSha256Hex,
          CreatedAtUtc = now,
          LastModifiedUtc = now,
          ExpiresAtUtc = opts.ExpiresAtUtc,
@@ -770,11 +839,19 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
          ContentDisposition = opts.ContentDisposition,
          ContentEncoding = opts.ContentEncoding,
          Tier = opts.Tier,
+         VersionId = ((byte)opts.WriteMode).ToString(CultureInfo.InvariantCulture),
          CustomMetadata = opts.CustomMetadata is null ? new Dictionary<string, string>(0, StringComparer.Ordinal) : new Dictionary<string, string>(opts.CustomMetadata, StringComparer.Ordinal),
          Tags = opts.Tags is null ? new Dictionary<string, string>(0, StringComparer.Ordinal) : new Dictionary<string, string>(opts.Tags, StringComparer.Ordinal)
       };
 
-      var bytes = LocalDiskMetadataSerializer.Serialize(markerMeta, opts.VerifyMagicBytes ? "verify" : "skip");
+      var markerFlag = opts.VerifyMagicBytes ? "verify" : "skip";
+
+      if (opts.AllowedMimeTypes is { Count: > 0 })
+      {
+         markerFlag = $"{markerFlag}|{string.Join(',', opts.AllowedMimeTypes)}";
+      }
+
+      var bytes = LocalDiskMetadataSerializer.Serialize(markerMeta, markerFlag);
       await File.WriteAllBytesAsync(Path.Combine(sessionDir, "session.meta"), bytes, ct).ConfigureAwait(false);
       return new(session);
    }
@@ -789,6 +866,11 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
    {
       ObjectDisposedException.ThrowIf(_disposed, this);
       ArgumentNullException.ThrowIfNull(content);
+
+      if (key.IsEmpty)
+      {
+         return new(StorageError.InvalidKey("Blob key must not be empty.", Name));
+      }
 
       if (partNumber is < 1 or > 10_000 || !IsSafeHexId(uploadId))
       {
@@ -809,8 +891,13 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
          return new(StorageError.NotFound($"Multipart upload '{uploadId}' has expired.", Name, key.Value));
       }
 
+      var effectiveMaxBytes = sessionMeta.ContentLength > 0
+         ? Math.Min(sessionMeta.ContentLength, _options.MaxBlobBytes)
+         : _options.MaxBlobBytes;
+
       var partPath = Path.Combine(sessionDir, $"{partNumber.ToString(CultureInfo.InvariantCulture)}.part");
       var tempPath = $"{partPath}.{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(4))}.tmp";
+      var tempEtagPath = $"{partPath}.{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(4))}.etag.tmp";
       long size = 0;
 
       try
@@ -831,13 +918,13 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
 
                size += read;
 
-               if (size > _options.MaxBlobBytes)
+               if (size > effectiveMaxBytes)
                {
                   await fs.DisposeAsync().ConfigureAwait(false);
                   TryDeleteFile(tempPath);
 
                   return new(StorageError.PayloadTooLarge(
-                     $"Multipart part exceeds maximum blob size of {_options.MaxBlobBytes.ToString(CultureInfo.InvariantCulture)} bytes.",
+                     $"Multipart part exceeds maximum blob size of {effectiveMaxBytes.ToString(CultureInfo.InvariantCulture)} bytes.",
                      Name,
                      key.Value));
                }
@@ -853,19 +940,37 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
             }
          }
 
-         File.Move(tempPath, partPath, overwrite: true);
-
          Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
          hasher.GetHashAndReset(digest);
          var shaHex = Convert.ToHexStringLower(digest);
          var etag = StorageHeaderSanitizer.FormatStrongETag(shaHex);
-         await File.WriteAllTextAsync($"{partPath}.etag", shaHex, ct).ConfigureAwait(false);
+
+         await File.WriteAllTextAsync(tempEtagPath, shaHex, ct).ConfigureAwait(false);
+
+         using var uploadLock = await _locks.AcquireAsync($"mp:{uploadId}", ct).ConfigureAwait(false);
+
+         if (!Directory.Exists(sessionDir))
+         {
+            TryDeleteFile(tempPath);
+            TryDeleteFile(tempEtagPath);
+            return new(StorageError.NotFound($"Multipart upload '{uploadId}' was aborted or completed.", Name, key.Value));
+         }
+
+         File.Move(tempPath, partPath, overwrite: true);
+         File.Move(tempEtagPath, $"{partPath}.etag", overwrite: true);
 
          return new(new MultipartPartInfo(partNumber, etag, size, shaHex));
+      }
+      catch (OperationCanceledException)
+      {
+         TryDeleteFile(tempPath);
+         TryDeleteFile(tempEtagPath);
+         throw;
       }
       catch (Exception ex)
       {
          TryDeleteFile(tempPath);
+         TryDeleteFile(tempEtagPath);
          return new(StorageError.BackendUnavailable("Failed to write multipart part.", Name, key.Value, ex));
       }
    }
@@ -879,11 +984,31 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
    {
       ObjectDisposedException.ThrowIf(_disposed, this);
 
+      if (key.IsEmpty)
+      {
+         return new(StorageError.InvalidKey("Blob key must not be empty.", Name));
+      }
+
       if (!IsSafeHexId(uploadId) || parts is null || parts.Count == 0)
       {
          return new(StorageError.InvalidArgument("Invalid multipart completion request.", Name, key.Value));
       }
 
+      var ordered = new List<MultipartPartInfo>(parts.Count);
+
+      for (var i = 0; i < parts.Count; i++)
+      {
+         if (parts[i] is null)
+         {
+            return new(StorageError.InvalidArgument("Multipart part entries must not be null.", Name, key.Value));
+         }
+
+         ordered.Add(parts[i]);
+      }
+
+      ordered.Sort(static (a, b) => a.PartNumber.CompareTo(b.PartNumber));
+
+      using var uploadLock = await _locks.AcquireAsync($"mp:{uploadId}", ct).ConfigureAwait(false);
       var sessionDir = GetSafeMultipartDirectory(uploadId);
       var sessionMetaPath = Path.Combine(sessionDir, "session.meta");
 
@@ -898,8 +1023,9 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
          return new(StorageError.NotFound($"Multipart upload '{uploadId}' has expired.", Name, key.Value));
       }
 
-      var ordered = new List<MultipartPartInfo>(parts);
-      ordered.Sort(static (a, b) => a.PartNumber.CompareTo(b.PartNumber));
+      var effectiveMaxBytes = sessionMeta.ContentLength > 0
+         ? Math.Min(sessionMeta.ContentLength, _options.MaxBlobBytes)
+         : _options.MaxBlobBytes;
 
       var seenPartNumbers = new HashSet<int>();
       var partPaths = new List<string>(ordered.Count);
@@ -924,17 +1050,17 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
 
          var expectedHex = (await File.ReadAllTextAsync(etagPath, ct).ConfigureAwait(false)).Trim();
 
-         if (!StorageHeaderSanitizer.ETagMatches(part.ETag, StorageHeaderSanitizer.FormatStrongETag(expectedHex)))
+         if (!StorageHeaderSanitizer.ExactStrongETagEquals(part.ETag, StorageHeaderSanitizer.FormatStrongETag(expectedHex)))
          {
             return new(StorageError.ChecksumMismatch($"Part {part.PartNumber.ToString(CultureInfo.InvariantCulture)} ETag mismatch.", Name, key.Value));
          }
 
          totalPartBytes += new FileInfo(partPath).Length;
 
-         if (totalPartBytes > _options.MaxBlobBytes)
+         if (totalPartBytes > effectiveMaxBytes)
          {
             return new(StorageError.PayloadTooLarge(
-               $"Assembled multipart payload exceeds maximum size of {_options.MaxBlobBytes.ToString(CultureInfo.InvariantCulture)} bytes.",
+               $"Assembled multipart payload exceeds maximum size of {effectiveMaxBytes.ToString(CultureInfo.InvariantCulture)} bytes.",
                Name,
                key.Value));
          }
@@ -942,11 +1068,11 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
          partPaths.Add(partPath);
       }
 
-      var assembledTemp = Path.Combine(_tempDirectory, $"mp_{uploadId}.tmp");
+      var assembledTemp = Path.Combine(_tempDirectory, $"mp_{uploadId}_{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(4))}.tmp");
 
       try
       {
-         await using (var outStream = new FileStream(assembledTemp, FileMode.Create, FileAccess.Write, FileShare.None, 65536, FileOptions.Asynchronous))
+         await using (var outStream = new FileStream(assembledTemp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, FileOptions.Asynchronous))
          {
             for (var i = 0; i < partPaths.Count; i++)
             {
@@ -955,9 +1081,27 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
             }
          }
 
+         var writeMode = BlobWriteMode.Overwrite;
+
+         if (!string.IsNullOrEmpty(sessionMeta.VersionId)
+            && byte.TryParse(sessionMeta.VersionId, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedMode)
+            && Enum.IsDefined((BlobWriteMode)parsedMode))
+         {
+            writeMode = (BlobWriteMode)parsedMode;
+         }
+
+         var verifyPipe = verifyMarker.IndexOf('|');
+         var verifyFlag = verifyPipe >= 0 ? verifyMarker[..verifyPipe] : verifyMarker;
+         IReadOnlyList<string>? allowedMimes = verifyPipe >= 0
+            ? verifyMarker[(verifyPipe + 1)..].Split(',', StringSplitOptions.RemoveEmptyEntries)
+            : null;
+
          var putOptions = new BlobPutOptions
          {
             ContentType = sessionMeta.ContentType,
+            ExpectedSha256Hex = sessionMeta.Sha256Hex,
+            WriteMode = writeMode,
+            IfMatchETag = writeMode == BlobWriteMode.IfMatch ? sessionMeta.ETag : null,
             CacheControl = sessionMeta.CacheControl,
             ContentDisposition = sessionMeta.ContentDisposition,
             ContentEncoding = sessionMeta.ContentEncoding,
@@ -965,7 +1109,9 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
             ExpiresAtUtc = sessionMeta.ExpiresAtUtc,
             CustomMetadata = sessionMeta.CustomMetadata,
             Tags = sessionMeta.Tags,
-            VerifyMagicBytes = string.Equals(verifyMarker, "verify", StringComparison.Ordinal)
+            VerifyMagicBytes = string.Equals(verifyFlag, "verify", StringComparison.Ordinal),
+            MaxBytes = sessionMeta.ContentLength > 0 ? sessionMeta.ContentLength : null,
+            AllowedMimeTypes = allowedMimes
          };
 
          Result<BlobMetadata, StorageError> result;
@@ -989,17 +1135,36 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
    }
 
    /// <inheritdoc />
-   public ValueTask<VoidResult<StorageError>> AbortMultipartUploadAsync(string uploadId, BlobKey key, CancellationToken ct = default)
+   public async ValueTask<VoidResult<StorageError>> AbortMultipartUploadAsync(string uploadId, BlobKey key, CancellationToken ct = default)
    {
       ObjectDisposedException.ThrowIf(_disposed, this);
-      ct.ThrowIfCancellationRequested();
 
-      if (IsSafeHexId(uploadId))
+      if (key.IsEmpty)
       {
-         TryDeleteDirectory(GetSafeMultipartDirectory(uploadId));
+         return new(StorageError.InvalidKey("Blob key must not be empty.", Name));
       }
 
-      return ValueTask.FromResult(new VoidResult<StorageError>());
+      if (!IsSafeHexId(uploadId))
+      {
+         return new(StorageError.InvalidArgument("Invalid multipart upload identifier.", Name, key.Value));
+      }
+
+      using var uploadLock = await _locks.AcquireAsync($"mp:{uploadId}", ct).ConfigureAwait(false);
+      var sessionDir = GetSafeMultipartDirectory(uploadId);
+      var sessionMetaPath = Path.Combine(sessionDir, "session.meta");
+
+      if (!TryReadMetadataRaw(sessionMetaPath, out var sessionMeta, out _))
+      {
+         return new();
+      }
+
+      if (sessionMeta.Key != key)
+      {
+         return new(StorageError.NotFound($"Multipart upload '{uploadId}' was not found.", Name, key.Value));
+      }
+
+      TryDeleteDirectory(sessionDir);
+      return new();
    }
 
    /// <summary>Sweeps expired blobs, expired multipart sessions, and orphaned unreferenced data files from disk.</summary>
@@ -1164,12 +1329,14 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
             4096,
             FileOptions.SequentialScan);
 
-         var len = (int)fs.Length;
+         var rawLen = fs.Length;
 
-         if (len <= 0 || len > 1024 * 1024)
+         if (rawLen <= 0 || rawLen > 1024 * 1024)
          {
             return false;
          }
+
+         var len = (int)rawLen;
 
          var bytes = new byte[len];
          var total = 0;

@@ -52,6 +52,9 @@ public sealed record BlobPutOptions
    /// <summary>Gets or sets an explicit target backing store name when writing through <c>IBlobStoreRouter</c>.</summary>
    public string? StoreName { get; init; }
 
+   /// <summary>Gets or sets an optional per-upload allowlist of permitted MIME types or wildcard prefixes (for example <c>image/*</c>).</summary>
+   public IReadOnlyList<string>? AllowedMimeTypes { get; init; }
+
    /// <summary>Gets or sets an optional actor identifier propagated to storage observers and audit sinks.</summary>
    public string? ActorId { get; init; }
 }

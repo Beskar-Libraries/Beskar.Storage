@@ -100,6 +100,21 @@ public readonly record struct BlobKey : IComparable<BlobKey>, ISpanFormattable, 
          {
             var ch = rawKey[i];
 
+            if (char.IsHighSurrogate(ch))
+            {
+               if (i + 1 >= rawKey.Length || !char.IsLowSurrogate(rawKey[i + 1]))
+               {
+                  return new(StorageError.InvalidKey($"Blob key contains an unpaired UTF-16 surrogate at index {i.ToString(CultureInfo.InvariantCulture)}."));
+               }
+            }
+            else if (char.IsLowSurrogate(ch))
+            {
+               if (i == 0 || !char.IsHighSurrogate(rawKey[i - 1]))
+               {
+                  return new(StorageError.InvalidKey($"Blob key contains an unpaired UTF-16 surrogate at index {i.ToString(CultureInfo.InvariantCulture)}."));
+               }
+            }
+
             if (ch == '\\' || ch == '\0' || ch == '?' || ch == '#' || ch == ':' || ch == '*' || ch == '"' || ch == '<' || ch == '>' || ch == '|' || char.IsControl(ch) || IsBidiOverrideChar(ch))
             {
                return new(StorageError.InvalidKey($"Blob key contains forbidden character at index {i.ToString(CultureInfo.InvariantCulture)}."));
@@ -184,14 +199,14 @@ public readonly record struct BlobKey : IComparable<BlobKey>, ISpanFormattable, 
       var trimmedPrefix = prefix.Trim('/');
       var trimmedChild = child.Trim('/');
 
+      if (trimmedChild.IsEmpty)
+      {
+         return new(StorageError.InvalidKey("Child blob key must not be empty."));
+      }
+
       if (trimmedPrefix.IsEmpty)
       {
          return TryCreate(trimmedChild);
-      }
-
-      if (trimmedChild.IsEmpty)
-      {
-         return TryCreate(trimmedPrefix);
       }
 
       var totalLength = trimmedPrefix.Length + 1 + trimmedChild.Length;
@@ -298,12 +313,7 @@ public readonly record struct BlobKey : IComparable<BlobKey>, ISpanFormattable, 
    private static bool IsWindowsReservedSegment(ReadOnlySpan<char> segment)
    {
       var dot = segment.IndexOf('.');
-      var stem = dot >= 0 ? segment[..dot] : segment;
-
-      if (stem.Length is < 3 or > 4)
-      {
-         return false;
-      }
+      var stem = (dot >= 0 ? segment[..dot] : segment).TrimEnd(' ');
 
       if (stem.Length == 3)
       {
@@ -313,15 +323,30 @@ public readonly record struct BlobKey : IComparable<BlobKey>, ISpanFormattable, 
             || stem.Equals("NUL", StringComparison.OrdinalIgnoreCase);
       }
 
-      var last = stem[3];
-
-      if (last is < '1' or > '9')
+      if (stem.Length == 4)
       {
-         return false;
+         var last = stem[3];
+
+         if (last is (< '1' or > '9') and not '\u00B9' and not '\u00B2' and not '\u00B3')
+         {
+            return false;
+         }
+
+         var prefix = stem[..3];
+         return prefix.Equals("COM", StringComparison.OrdinalIgnoreCase)
+            || prefix.Equals("LPT", StringComparison.OrdinalIgnoreCase);
       }
 
-      var prefix = stem[..3];
-      return prefix.Equals("COM", StringComparison.OrdinalIgnoreCase)
-         || prefix.Equals("LPT", StringComparison.OrdinalIgnoreCase);
+      if (stem.Length == 6)
+      {
+         return stem.Equals("CONIN$", StringComparison.OrdinalIgnoreCase);
+      }
+
+      if (stem.Length == 7)
+      {
+         return stem.Equals("CONOUT$", StringComparison.OrdinalIgnoreCase);
+      }
+
+      return false;
    }
 }

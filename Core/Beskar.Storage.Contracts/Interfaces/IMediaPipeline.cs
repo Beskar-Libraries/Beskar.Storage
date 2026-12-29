@@ -13,6 +13,9 @@ public interface IMediaPipeline
    /// <summary>Gets all registered named media presets.</summary>
    public IReadOnlyDictionary<string, MediaPreset> Presets { get; }
 
+   /// <summary>Gets a value indicating whether transform URL signing or signature enforcement is enabled on this pipeline.</summary>
+   public bool IsSigningEnabled => false;
+
    /// <summary>Returns a cached or freshly transformed image derivative for the specified source blob and transform spec.</summary>
    public ValueTask<Result<ImageTransformOutput, StorageError>> GetOrCreateAsync(
       string? storeName,

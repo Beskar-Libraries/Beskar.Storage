@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+using Beskar.Memory.Owners;
 using Beskar.Memory.Results;
 using Beskar.Storage.Contracts.Primitives;
 
@@ -8,7 +11,7 @@ namespace Beskar.Storage.Security;
 /// </summary>
 public static class StorageHeaderSanitizer
 {
-   /// <summary>Returns <see langword="true"/> when <paramref name="value"/> is null or contains no CR, LF, or NUL characters.</summary>
+   /// <summary>Returns <see langword="true"/> when <paramref name="value"/> is null or contains only RFC 9110 visible ASCII and horizontal tabs.</summary>
    public static bool IsSafeOptionalHeaderValue(string? value)
    {
       if (string.IsNullOrEmpty(value))
@@ -20,13 +23,47 @@ public static class StorageHeaderSanitizer
       {
          var ch = value[i];
 
-         if (ch is '\r' or '\n' or '\0')
+         if (ch != '\t' && (ch < 0x20 || ch > 0x7E))
          {
             return false;
          }
       }
 
       return true;
+   }
+
+   /// <summary>Returns <see langword="true"/> when <paramref name="value"/> is null or a syntactically valid, header-safe RFC 9110 media type.</summary>
+   public static bool IsSafeOptionalContentType(string? value)
+   {
+      if (string.IsNullOrEmpty(value))
+      {
+         return true;
+      }
+
+      if (!IsSafeOptionalHeaderValue(value))
+      {
+         return false;
+      }
+
+      var span = value.AsSpan();
+      var semi = span.IndexOf(';');
+      var mediaType = (semi >= 0 ? span[..semi] : span).Trim();
+      var slash = mediaType.IndexOf('/');
+
+      if (slash <= 0 || slash == mediaType.Length - 1)
+      {
+         return false;
+      }
+
+      var typePart = mediaType[..slash];
+      var subTypePart = mediaType[(slash + 1)..];
+
+      if (subTypePart.IndexOf('/') >= 0)
+      {
+         return false;
+      }
+
+      return IsValidMimeToken(typePart) && IsValidMimeToken(subTypePart);
    }
 
    /// <summary>Returns <see langword="true"/> when <paramref name="name"/> is a non-empty RFC 9110 HTTP header token.</summary>
@@ -61,10 +98,87 @@ public static class StorageHeaderSanitizer
 
       if (trimmed.Length >= 2 && trimmed[0] == '"' && trimmed[^1] == '"')
       {
+         var inner = trimmed.AsSpan(1, trimmed.Length - 2);
+
+         if (!IsSafeOpaqueTag(inner))
+         {
+            throw new ArgumentException("ETag value contains invalid characters.", nameof(tokenOrHex));
+         }
+
          return trimmed;
       }
 
+      if (!IsSafeOpaqueTag(trimmed.AsSpan()))
+      {
+         throw new ArgumentException("ETag value contains invalid characters.", nameof(tokenOrHex));
+      }
+
       return $"\"{trimmed}\"";
+   }
+
+   /// <summary>Performs strict single strong ETag equality without wildcard, weak-tag, or list matching (suitable for multipart part verification).</summary>
+   public static bool ExactStrongETagEquals(string? providedETag, string actualETag)
+   {
+      if (string.IsNullOrWhiteSpace(providedETag) || string.IsNullOrWhiteSpace(actualETag))
+      {
+         return false;
+      }
+
+      var provided = providedETag.AsSpan().Trim();
+      var actual = actualETag.AsSpan().Trim();
+
+      if (provided is "*" || IsWeakETag(provided) || IsWeakETag(actual))
+      {
+         return false;
+      }
+
+      if (provided.IndexOf(',') >= 0 && !(provided.Length >= 2 && provided[0] == '"' && provided[^1] == '"'))
+      {
+         return false;
+      }
+
+      var pUnquoted = UnquoteStrongETag(provided, out var pValid);
+      var aUnquoted = UnquoteStrongETag(actual, out var aValid);
+
+      if (!pValid || !aValid || pUnquoted.IsEmpty || pUnquoted.Length != aUnquoted.Length)
+      {
+         return false;
+      }
+
+      return pUnquoted.SequenceEqual(aUnquoted);
+   }
+
+   /// <summary>Performs constant-time case-insensitive equality on ASCII hexadecimal digests (such as SHA-256 checksums).</summary>
+   public static bool FixedTimeHexEquals(string? left, string? right)
+   {
+      if (string.IsNullOrEmpty(left) || string.IsNullOrEmpty(right) || left.Length != right.Length)
+      {
+         return false;
+      }
+
+      var len = left.Length;
+      Span<byte> stackLeft = stackalloc byte[128];
+      Span<byte> stackRight = stackalloc byte[128];
+      using var leftOwner = len <= 128 ? new SpanOwner<byte>(stackLeft[..len]) : new SpanOwner<byte>(len, clearArray: false);
+      using var rightOwner = len <= 128 ? new SpanOwner<byte>(stackRight[..len]) : new SpanOwner<byte>(len, clearArray: false);
+      var lSpan = leftOwner.Span;
+      var rSpan = rightOwner.Span;
+
+      for (var i = 0; i < len; i++)
+      {
+         var lc = left[i];
+         var rc = right[i];
+
+         if (lc > 0x7F || rc > 0x7F)
+         {
+            return false;
+         }
+
+         lSpan[i] = (byte)(lc is >= 'A' and <= 'Z' ? lc + 32 : lc);
+         rSpan[i] = (byte)(rc is >= 'A' and <= 'Z' ? rc + 32 : rc);
+      }
+
+      return CryptographicOperations.FixedTimeEquals(lSpan, rSpan);
    }
 
    /// <summary>Compares an HTTP <c>If-Match</c> or <c>If-None-Match</c> header list against an entity ETag per RFC 9110.</summary>
@@ -93,9 +207,14 @@ public static class StorageHeaderSanitizer
 
       while (!headerSpan.IsEmpty)
       {
-         var comma = headerSpan.IndexOf(',');
+         var comma = FindUnquotedComma(headerSpan);
          var candidate = comma >= 0 ? headerSpan[..comma].Trim() : headerSpan.Trim();
          headerSpan = comma >= 0 ? headerSpan[(comma + 1)..] : [];
+
+         if (candidate.IsEmpty)
+         {
+            continue;
+         }
 
          if (candidate is "*")
          {
@@ -157,15 +276,6 @@ public static class StorageHeaderSanitizer
       });
    }
 
-   private static bool IsWeakETag(ReadOnlySpan<char> etag)
-      => etag.StartsWith("W/", StringComparison.OrdinalIgnoreCase);
-
-   private static DateTimeOffset TruncateToSeconds(DateTimeOffset utc)
-   {
-      var u = utc.ToUniversalTime();
-      return new DateTimeOffset(u.UtcTicks - (u.UtcTicks % TimeSpan.TicksPerSecond), TimeSpan.Zero);
-   }
-
    /// <summary>Validates and resolves a byte-range or suffix-range request against a blob's total length.</summary>
    public static Result<(long Start, long End, long Length), StorageError> ResolveByteRange(
       long totalLength,
@@ -223,6 +333,36 @@ public static class StorageHeaderSanitizer
       return new((start, end, effectiveLength));
    }
 
+   private static bool IsWeakETag(ReadOnlySpan<char> etag)
+      => etag.StartsWith("W/", StringComparison.OrdinalIgnoreCase);
+
+   private static DateTimeOffset TruncateToSeconds(DateTimeOffset utc)
+   {
+      var u = utc.ToUniversalTime();
+      return new DateTimeOffset(u.UtcTicks - (u.UtcTicks % TimeSpan.TicksPerSecond), TimeSpan.Zero);
+   }
+
+   private static int FindUnquotedComma(ReadOnlySpan<char> span)
+   {
+      var inQuotes = false;
+
+      for (var i = 0; i < span.Length; i++)
+      {
+         var ch = span[i];
+
+         if (ch == '"')
+         {
+            inQuotes = !inQuotes;
+         }
+         else if (ch == ',' && !inQuotes)
+         {
+            return i;
+         }
+      }
+
+      return -1;
+   }
+
    private static ReadOnlySpan<char> UnquoteETag(ReadOnlySpan<char> etag)
    {
       etag = etag.Trim();
@@ -238,5 +378,62 @@ public static class StorageHeaderSanitizer
       }
 
       return etag;
+   }
+
+   private static ReadOnlySpan<char> UnquoteStrongETag(ReadOnlySpan<char> etag, out bool isValid)
+   {
+      if (etag.Length >= 2 && etag[0] == '"' && etag[^1] == '"')
+      {
+         var inner = etag[1..^1];
+         isValid = IsSafeOpaqueTag(inner);
+         return inner;
+      }
+
+      isValid = IsSafeOpaqueTag(etag);
+      return etag;
+   }
+
+   private static bool IsSafeOpaqueTag(ReadOnlySpan<char> value)
+   {
+      if (value.IsEmpty)
+      {
+         return false;
+      }
+
+      for (var i = 0; i < value.Length; i++)
+      {
+         var ch = value[i];
+
+         if (ch == '"' || ch < 0x21 || ch > 0x7E)
+         {
+            return false;
+         }
+      }
+
+      return true;
+   }
+
+   private static bool IsValidMimeToken(ReadOnlySpan<char> token)
+   {
+      if (token.IsEmpty || token.Length > 127)
+      {
+         return false;
+      }
+
+      for (var i = 0; i < token.Length; i++)
+      {
+         var ch = token[i];
+         var valid = (ch >= 'a' && ch <= 'z')
+            || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9')
+            || ch is '!' or '#' or '$' or '&' or '-' or '^' or '_' or '.' or '+';
+
+         if (!valid)
+         {
+            return false;
+         }
+      }
+
+      return true;
    }
 }
