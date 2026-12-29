@@ -8,6 +8,7 @@ namespace Beskar.Storage.PostgreSql;
 internal sealed class PostgreSqlChunkedReadStream : Stream
 {
    private readonly NpgsqlConnection _connection;
+   private readonly NpgsqlTransaction? _transaction;
    private readonly NpgsqlCommand _command;
    private readonly NpgsqlDataReader _reader;
    private readonly long _length;
@@ -19,12 +20,14 @@ internal sealed class PostgreSqlChunkedReadStream : Stream
 
    public PostgreSqlChunkedReadStream(
       NpgsqlConnection connection,
+      NpgsqlTransaction? transaction,
       NpgsqlCommand command,
       NpgsqlDataReader reader,
       long length,
       int skipInitial)
    {
       _connection = connection;
+      _transaction = transaction;
       _command = command;
       _reader = reader;
       _length = length;
@@ -32,7 +35,7 @@ internal sealed class PostgreSqlChunkedReadStream : Stream
       _skipInitial = skipInitial;
    }
 
-   public override bool CanRead => true;
+   public override bool CanRead => !_disposed;
 
    public override bool CanSeek => false;
 
@@ -65,8 +68,7 @@ internal sealed class PostgreSqlChunkedReadStream : Stream
       {
          if (!_reader.Read())
          {
-            _remaining = 0;
-            return 0;
+            throw new EndOfStreamException("Unexpected end of PostgreSQL blob chunk stream.");
          }
 
          _currentChunk = _reader.GetFieldValue<byte[]>(0);
@@ -95,8 +97,7 @@ internal sealed class PostgreSqlChunkedReadStream : Stream
       {
          if (!await _reader.ReadAsync(cancellationToken).ConfigureAwait(false))
          {
-            _remaining = 0;
-            return 0;
+            throw new EndOfStreamException("Unexpected end of PostgreSQL blob chunk stream.");
          }
 
          _currentChunk = await _reader.GetFieldValueAsync<byte[]>(0, cancellationToken).ConfigureAwait(false);
@@ -136,9 +137,28 @@ internal sealed class PostgreSqlChunkedReadStream : Stream
 
          if (disposing)
          {
-            _reader.Dispose();
-            _command.Dispose();
-            _connection.Dispose();
+            try
+            {
+               _reader.Dispose();
+            }
+            finally
+            {
+               try
+               {
+                  _command.Dispose();
+               }
+               finally
+               {
+                  try
+                  {
+                     _transaction?.Dispose();
+                  }
+                  finally
+                  {
+                     _connection.Dispose();
+                  }
+               }
+            }
          }
       }
 
@@ -150,9 +170,32 @@ internal sealed class PostgreSqlChunkedReadStream : Stream
       if (!_disposed)
       {
          _disposed = true;
-         await _reader.DisposeAsync().ConfigureAwait(false);
-         await _command.DisposeAsync().ConfigureAwait(false);
-         await _connection.DisposeAsync().ConfigureAwait(false);
+
+         try
+         {
+            await _reader.DisposeAsync().ConfigureAwait(false);
+         }
+         finally
+         {
+            try
+            {
+               await _command.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+               try
+               {
+                  if (_transaction is not null)
+                  {
+                     await _transaction.DisposeAsync().ConfigureAwait(false);
+                  }
+               }
+               finally
+               {
+                  await _connection.DisposeAsync().ConfigureAwait(false);
+               }
+            }
+         }
       }
 
       await base.DisposeAsync().ConfigureAwait(false);

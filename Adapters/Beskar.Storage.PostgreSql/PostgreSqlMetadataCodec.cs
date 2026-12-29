@@ -10,11 +10,22 @@ namespace Beskar.Storage.PostgreSql;
 /// </summary>
 internal static class PostgreSqlMetadataCodec
 {
-   public static byte[] Encode(IReadOnlyDictionary<string, string>? dictionary)
+   public const int MaxEntries = 4096;
+
+   public static bool TryEncode(IReadOnlyDictionary<string, string>? dictionary, out byte[] encoded, out string? error)
    {
       if (dictionary is null || dictionary.Count == 0)
       {
-         return [];
+         encoded = [];
+         error = null;
+         return true;
+      }
+
+      if (dictionary.Count > MaxEntries)
+      {
+         encoded = [];
+         error = $"Metadata dictionary exceeds the maximum limit of {MaxEntries} entries.";
+         return false;
       }
 
       Span<byte> stack = stackalloc byte[256];
@@ -27,8 +38,55 @@ internal static class PostgreSqlMetadataCodec
 
          foreach (var pair in dictionary)
          {
+            if (pair.Key is null || pair.Value is null)
+            {
+               encoded = [];
+               error = "Metadata keys and values must not be null.";
+               return false;
+            }
+
             WriteString(ref writer, pair.Key);
             WriteString(ref writer, pair.Value);
+         }
+
+         encoded = writer.WrittenSpan.ToArray();
+         error = null;
+         return true;
+      }
+      finally
+      {
+         writer.Dispose();
+      }
+   }
+
+   public static byte[] Encode(IReadOnlyDictionary<string, string>? dictionary)
+   {
+      if (!TryEncode(dictionary, out var encoded, out var error))
+      {
+         throw new ArgumentException(error, nameof(dictionary));
+      }
+
+      return encoded;
+   }
+
+   public static byte[] EncodeStringList(IReadOnlyList<string>? values)
+   {
+      if (values is null || values.Count == 0)
+      {
+         return [];
+      }
+
+      Span<byte> stack = stackalloc byte[256];
+      var writer = new BufferWriter<byte>(stack);
+
+      try
+      {
+         var countSpan = writer.AcquireSpan(4);
+         BinaryPrimitives.WriteInt32BigEndian(countSpan, values.Count);
+
+         for (var i = 0; i < values.Count; i++)
+         {
+            WriteString(ref writer, values[i] ?? string.Empty);
          }
 
          return writer.WrittenSpan.ToArray();
@@ -37,6 +95,37 @@ internal static class PostgreSqlMetadataCodec
       {
          writer.Dispose();
       }
+   }
+
+   public static IReadOnlyList<string>? DecodeStringList(ReadOnlySpan<byte> bytes)
+   {
+      if (bytes.Length < 4)
+      {
+         return null;
+      }
+
+      var offset = 0;
+      var count = BinaryPrimitives.ReadInt32BigEndian(bytes.Slice(offset, 4));
+      offset += 4;
+
+      if (count <= 0 || count > MaxEntries)
+      {
+         return null;
+      }
+
+      var list = new List<string>(count);
+
+      for (var i = 0; i < count; i++)
+      {
+         if (!TryReadString(bytes, ref offset, out var item))
+         {
+            break;
+         }
+
+         list.Add(item);
+      }
+
+      return list.Count == 0 ? null : list;
    }
 
    public static IReadOnlyDictionary<string, string> Decode(ReadOnlySpan<byte> bytes)

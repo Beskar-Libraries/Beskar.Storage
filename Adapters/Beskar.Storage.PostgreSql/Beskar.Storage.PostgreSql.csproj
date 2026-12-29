@@ -11,7 +11,7 @@
 
    <ItemGroup>
       <ProjectReference Include="..\..\Core\Beskar.Storage.Contracts\Beskar.Storage.Contracts.csproj" />
-      <ProjectReference Include="..\..\Core\Beskar.Storage\Beskar.Storage.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Storage\Beskar.Storage.csproj" PrivateAssets="none" />
    </ItemGroup>
 
    <ItemGroup>

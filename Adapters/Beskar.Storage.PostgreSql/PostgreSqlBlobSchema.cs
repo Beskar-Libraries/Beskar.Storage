@@ -5,14 +5,17 @@ namespace Beskar.Storage.PostgreSql;
 /// </summary>
 public static class PostgreSqlBlobSchema
 {
+   /// <summary>Maximum allowed character length for PostgreSQL schema and table-prefix identifiers so derived table and index names never exceed the 63-byte PostgreSQL NAMEDATALEN limit.</summary>
+   public const int MaxIdentifierLength = 40;
+
    /// <summary>Validates that a schema or table identifier contains only safe ASCII identifier characters.</summary>
    public static string ValidateIdentifier(string identifier, string paramName)
    {
       ArgumentException.ThrowIfNullOrWhiteSpace(identifier, paramName);
 
-      if (identifier.Length > 48)
+      if (identifier.Length > MaxIdentifierLength)
       {
-         throw new ArgumentException("SQL identifier must not exceed 48 characters.", paramName);
+         throw new ArgumentException($"SQL identifier must not exceed {MaxIdentifierLength} characters.", paramName);
       }
 
       if (identifier[0] is not ((>= 'a' and <= 'z') or '_'))
@@ -42,9 +45,21 @@ public static class PostgreSqlBlobSchema
       var chunks = $"\"{schema}\".\"{prefix}_chunks\"";
       var mpSessions = $"\"{schema}\".\"{prefix}_multipart_sessions\"";
       var mpParts = $"\"{schema}\".\"{prefix}_multipart_parts\"";
+      var createSchemaSql = string.Equals(schema, "public", StringComparison.Ordinal)
+         ? string.Empty
+         : $"""
+           DO $$
+           BEGIN
+              IF NOT EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = '{schema}') THEN
+                 EXECUTE 'CREATE SCHEMA "{schema}"';
+              END IF;
+           EXCEPTION WHEN insufficient_privilege THEN
+              NULL;
+           END $$;
+           """;
 
       return $"""
-         CREATE SCHEMA IF NOT EXISTS "{schema}";
+         {createSchemaSql}
          CREATE TABLE IF NOT EXISTS {entries} (
             blob_key TEXT COLLATE "C" PRIMARY KEY NOT NULL,
             content_length BIGINT NOT NULL,
@@ -83,8 +98,18 @@ public static class PostgreSqlBlobSchema
             tags BYTEA NOT NULL,
             verify_magic BOOLEAN NOT NULL,
             initiated_utc TIMESTAMPTZ NOT NULL,
-            expires_utc TIMESTAMPTZ NOT NULL
+            expires_utc TIMESTAMPTZ NOT NULL,
+            write_mode SMALLINT NOT NULL DEFAULT 0,
+            if_match_etag TEXT NULL,
+            expected_sha256_hex TEXT NULL,
+            max_bytes BIGINT NULL,
+            allowed_mime_types BYTEA NOT NULL DEFAULT '\x'::bytea
          );
+         ALTER TABLE {mpSessions} ADD COLUMN IF NOT EXISTS write_mode SMALLINT NOT NULL DEFAULT 0;
+         ALTER TABLE {mpSessions} ADD COLUMN IF NOT EXISTS if_match_etag TEXT NULL;
+         ALTER TABLE {mpSessions} ADD COLUMN IF NOT EXISTS expected_sha256_hex TEXT NULL;
+         ALTER TABLE {mpSessions} ADD COLUMN IF NOT EXISTS max_bytes BIGINT NULL;
+         ALTER TABLE {mpSessions} ADD COLUMN IF NOT EXISTS allowed_mime_types BYTEA NOT NULL DEFAULT '\x'::bytea;
          CREATE TABLE IF NOT EXISTS {mpParts} (
             upload_id TEXT NOT NULL REFERENCES {mpSessions}(upload_id) ON DELETE CASCADE,
             part_number INTEGER NOT NULL,

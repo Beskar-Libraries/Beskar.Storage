@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.ObjectModel;
+using System.Data;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -22,11 +23,14 @@ namespace Beskar.Storage.Sqlite;
 /// </summary>
 public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, IDisposable
 {
+   private const int SpoolMemoryThresholdBytes = 4 * 1024 * 1024;
+
    private readonly SqliteBlobStoreOptions _options;
    private readonly IMimeInspector _mimeInspector;
    private readonly TimeProvider _timeProvider;
    private readonly int _chunkSize;
    private readonly SemaphoreSlim _writeGate = new(1, 1);
+   private readonly SqliteConnection? _inMemoryKeepAlive;
    private bool _disposed;
 
    /// <summary>Initializes a new <see cref="SqliteBlobStore"/> and ensures its schema exists when configured.</summary>
@@ -41,9 +45,26 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
       _timeProvider = options.TimeProvider ?? TimeProvider.System;
       _chunkSize = Math.Clamp(options.ChunkSizeBytes, 4096, 4 * 1024 * 1024);
 
-      if (options.AutoCreateSchema)
+      var csb = new SqliteConnectionStringBuilder(options.ConnectionString);
+
+      if (string.Equals(csb.DataSource, ":memory:", StringComparison.OrdinalIgnoreCase)
+         || csb.Mode == SqliteOpenMode.Memory)
       {
-         InitializeSchema();
+         _inMemoryKeepAlive = new SqliteConnection(options.ConnectionString);
+         _inMemoryKeepAlive.Open();
+      }
+
+      try
+      {
+         if (options.AutoCreateSchema)
+         {
+            InitializeSchema();
+         }
+      }
+      catch
+      {
+         _inMemoryKeepAlive?.Dispose();
+         throw;
       }
    }
 
@@ -96,12 +117,34 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
       var opts = options ?? BlobPutOptions.Default;
 
       if (!StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.CacheControl)
-         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.ContentDisposition))
+         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.ContentDisposition)
+         || !StorageHeaderSanitizer.IsSafeOptionalContentType(opts.ContentType))
       {
-         return new(StorageError.InvalidArgument("HTTP headers must not contain CR or LF characters.", Name, key.Value));
+         return new(StorageError.InvalidArgument("HTTP headers must not contain CR, LF, or invalid control characters.", Name, key.Value));
+      }
+
+      if (opts.MaxBytes is <= 0)
+      {
+         return new(StorageError.InvalidArgument("MaxBytes must be greater than zero.", Name, key.Value));
       }
 
       var maxBytes = Math.Min(opts.MaxBytes ?? _options.MaxBlobBytes, _options.MaxBlobBytes);
+
+      if (maxBytes <= 0)
+      {
+         return new(StorageError.InvalidArgument("MaxBytes must be greater than zero.", Name, key.Value));
+      }
+
+      if (!SqliteMetadataCodec.TryEncode(opts.CustomMetadata, out var metaBytes, out var metaError))
+      {
+         return new(StorageError.InvalidArgument(metaError ?? "Invalid custom metadata.", Name, key.Value));
+      }
+
+      if (!SqliteMetadataCodec.TryEncode(opts.Tags, out var tagBytes, out var tagError))
+      {
+         return new(StorageError.InvalidArgument(tagError ?? "Invalid tags.", Name, key.Value));
+      }
+
       using var peekable = await PeekableStream.CreateAsync(content, MagicMimeInspector.RecommendedHeaderBytes, leaveOpen: true, ct).ConfigureAwait(false);
 
       string contentType;
@@ -122,54 +165,20 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
          contentType = opts.ContentType ?? MagicMimeInspector.GetMimeTypeForExtension(key.AsSpan());
       }
 
-      await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+      if (opts.AllowedMimeTypes is not null && !MimePolicy.IsAllowedByList(contentType, opts.AllowedMimeTypes))
+      {
+         return new(StorageError.DisallowedContentType($"Content type '{contentType}' is not permitted by AllowedMimeTypes.", Name, key.Value));
+      }
+
+      List<byte[]>? stagedChunks = [];
+      FileStream? spillFile = null;
+      long totalBytes = 0;
+      string shaHex;
 
       try
       {
-         await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
-         await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
-
-         var now = _timeProvider.GetUtcNow();
-         var nowTicks = now.UtcTicks;
-         var existing = await ReadEntryMetadataAsync(conn, tx, key.Value, nowTicks, ct).ConfigureAwait(false);
-
-         if (opts.WriteMode == BlobWriteMode.CreateOnly && existing is not null)
-         {
-            await tx.RollbackAsync(ct).ConfigureAwait(false);
-            return new(StorageError.AlreadyExists($"Blob '{key.Value}' already exists.", Name, key.Value));
-         }
-
-         if (opts.WriteMode == BlobWriteMode.IfMatch)
-         {
-            if (existing is null || !StorageHeaderSanitizer.ETagMatches(opts.IfMatchETag, existing.ETag, strongComparison: true))
-            {
-               await tx.RollbackAsync(ct).ConfigureAwait(false);
-               return new(StorageError.PreconditionFailed("If-Match ETag precondition failed.", Name, key.Value));
-            }
-         }
-
-         var versionId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
-
-         await using (var delChunks = conn.CreateCommand())
-         {
-            delChunks.Transaction = tx;
-            delChunks.CommandText = "DELETE FROM beskar_blob_chunks WHERE blob_key = $key;";
-            delChunks.Parameters.AddWithValue("$key", key.Value);
-            await delChunks.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-         }
-
          using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
          using var chunkOwner = new MemoryOwner<byte>(_chunkSize, clearArray: false);
-         long totalBytes = 0;
-         var chunkIndex = 0;
-
-         await using var insertChunk = conn.CreateCommand();
-         insertChunk.Transaction = tx;
-         insertChunk.CommandText = "INSERT INTO beskar_blob_chunks (blob_key, chunk_index, data) VALUES ($key, $idx, $data);";
-         var pKey = insertChunk.Parameters.Add("$key", SqliteType.Text);
-         var pIdx = insertChunk.Parameters.Add("$idx", SqliteType.Integer);
-         var pData = insertChunk.Parameters.Add("$data", SqliteType.Blob);
-         pKey.Value = key.Value;
 
          while (true)
          {
@@ -184,7 +193,6 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
 
             if (totalBytes > maxBytes)
             {
-               await tx.RollbackAsync(ct).ConfigureAwait(false);
                return new(StorageError.PayloadTooLarge(
                   $"Upload exceeds maximum size of {maxBytes.ToString(CultureInfo.InvariantCulture)} bytes.",
                   Name,
@@ -192,9 +200,28 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
             }
 
             hasher.AppendData(chunkOwner.Span[..filled]);
-            pIdx.Value = chunkIndex++;
-            pData.Value = chunkOwner.Span[..filled].ToArray();
-            await insertChunk.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+            if (spillFile is null && stagedChunks is not null && totalBytes > SpoolMemoryThresholdBytes)
+            {
+               var spillPath = Path.Combine(Path.GetTempPath(), $"beskar-sqlite-stage-{Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture)}.tmp");
+               spillFile = new FileStream(spillPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.Asynchronous | FileOptions.DeleteOnClose);
+
+               for (var i = 0; i < stagedChunks.Count; i++)
+               {
+                  await spillFile.WriteAsync(stagedChunks[i], ct).ConfigureAwait(false);
+               }
+
+               stagedChunks = null;
+            }
+
+            if (spillFile is not null)
+            {
+               await spillFile.WriteAsync(chunkOwner.Memory[..filled], ct).ConfigureAwait(false);
+            }
+            else if (stagedChunks is not null)
+            {
+               stagedChunks.Add(chunkOwner.Span[..filled].ToArray());
+            }
          }
 
          Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
@@ -202,101 +229,186 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
 
          if (!string.IsNullOrEmpty(opts.ExpectedSha256Hex) && !Sha256HexMatches(opts.ExpectedSha256Hex, digest))
          {
-            await tx.RollbackAsync(ct).ConfigureAwait(false);
             return new(StorageError.ChecksumMismatch("Computed SHA-256 digest does not match ExpectedSha256Hex.", Name, key.Value));
          }
 
-         var shaHex = Convert.ToHexStringLower(digest);
+         shaHex = Convert.ToHexStringLower(digest);
          var etag = StorageHeaderSanitizer.FormatStrongETag(shaHex);
-         var createdTicks = existing?.CreatedAtUtc.UtcTicks ?? nowTicks;
-         var metaBytes = SqliteMetadataCodec.Encode(opts.CustomMetadata);
-         var tagBytes = SqliteMetadataCodec.Encode(opts.Tags);
 
-         await using (var upsert = conn.CreateCommand())
+         if (spillFile is not null)
          {
-            upsert.Transaction = tx;
-            upsert.CommandText = """
-               INSERT INTO beskar_blob_entries
-                  (blob_key, content_length, chunk_size, content_type, etag, sha256_hex,
-                   created_utc_ticks, modified_utc_ticks, expires_utc_ticks,
-                   cache_control, content_disposition, content_encoding, tier,
-                   version_id, custom_metadata, tags)
-               VALUES
-                  ($key, $len, $chunkSize, $ct, $etag, $sha,
-                   $created, $modified, $expires,
-                   $cc, $cd, $ce, $tier,
-                   $ver, $meta, $tags)
-               ON CONFLICT(blob_key) DO UPDATE SET
-                  content_length = excluded.content_length,
-                  chunk_size = excluded.chunk_size,
-                  content_type = excluded.content_type,
-                  etag = excluded.etag,
-                  sha256_hex = excluded.sha256_hex,
-                  created_utc_ticks = excluded.created_utc_ticks,
-                  modified_utc_ticks = excluded.modified_utc_ticks,
-                  expires_utc_ticks = excluded.expires_utc_ticks,
-                  cache_control = excluded.cache_control,
-                  content_disposition = excluded.content_disposition,
-                  content_encoding = excluded.content_encoding,
-                  tier = excluded.tier,
-                  version_id = excluded.version_id,
-                  custom_metadata = excluded.custom_metadata,
-                  tags = excluded.tags;
-               """;
-
-            upsert.Parameters.AddWithValue("$key", key.Value);
-            upsert.Parameters.AddWithValue("$len", totalBytes);
-            upsert.Parameters.AddWithValue("$chunkSize", _chunkSize);
-            upsert.Parameters.AddWithValue("$ct", contentType);
-            upsert.Parameters.AddWithValue("$etag", etag);
-            upsert.Parameters.AddWithValue("$sha", shaHex);
-            upsert.Parameters.AddWithValue("$created", createdTicks);
-            upsert.Parameters.AddWithValue("$modified", nowTicks);
-            upsert.Parameters.AddWithValue("$expires", opts.ExpiresAtUtc is null ? DBNull.Value : opts.ExpiresAtUtc.Value.UtcTicks);
-            upsert.Parameters.AddWithValue("$cc", (object?)opts.CacheControl ?? DBNull.Value);
-            upsert.Parameters.AddWithValue("$cd", (object?)opts.ContentDisposition ?? DBNull.Value);
-            upsert.Parameters.AddWithValue("$ce", (int)opts.ContentEncoding);
-            upsert.Parameters.AddWithValue("$tier", (int)opts.Tier);
-            upsert.Parameters.AddWithValue("$ver", versionId);
-            upsert.Parameters.AddWithValue("$meta", metaBytes);
-            upsert.Parameters.AddWithValue("$tags", tagBytes);
-
-            await upsert.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            spillFile.Position = 0;
          }
 
-         await tx.CommitAsync(ct).ConfigureAwait(false);
+         await _writeGate.WaitAsync(ct).ConfigureAwait(false);
 
-         return new(new BlobMetadata
+         try
          {
-            Key = key,
-            StoreName = Name,
-            ContentLength = totalBytes,
-            ContentType = contentType,
-            ETag = etag,
-            Sha256Hex = shaHex,
-            CreatedAtUtc = new DateTimeOffset(createdTicks, TimeSpan.Zero),
-            LastModifiedUtc = now,
-            ExpiresAtUtc = opts.ExpiresAtUtc,
-            CacheControl = opts.CacheControl,
-            ContentDisposition = opts.ContentDisposition,
-            ContentEncoding = opts.ContentEncoding,
-            Tier = opts.Tier,
-            VersionId = versionId,
-            CustomMetadata = opts.CustomMetadata is { Count: > 0 }
-               ? new Dictionary<string, string>(opts.CustomMetadata, StringComparer.Ordinal)
-               : ReadOnlyDictionary<string, string>.Empty,
-            Tags = opts.Tags is { Count: > 0 }
-               ? new Dictionary<string, string>(opts.Tags, StringComparer.Ordinal)
-               : ReadOnlyDictionary<string, string>.Empty
-         });
-      }
-      catch (Exception ex) when (ex is not OperationCanceledException)
-      {
-         return new(StorageError.BackendUnavailable("SQLite blob write failed.", Name, key.Value, ex));
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            var now = _timeProvider.GetUtcNow();
+            var nowTicks = now.UtcTicks;
+            var existing = await ReadEntryMetadataAsync(conn, tx, key.Value, nowTicks, ct).ConfigureAwait(false);
+
+            if (opts.WriteMode == BlobWriteMode.CreateOnly && existing is not null)
+            {
+               await tx.RollbackAsync(ct).ConfigureAwait(false);
+               return new(StorageError.AlreadyExists($"Blob '{key.Value}' already exists.", Name, key.Value));
+            }
+
+            if (opts.WriteMode == BlobWriteMode.IfMatch)
+            {
+               if (existing is null || !StorageHeaderSanitizer.ETagMatches(opts.IfMatchETag, existing.ETag, strongComparison: true))
+               {
+                  await tx.RollbackAsync(ct).ConfigureAwait(false);
+                  return new(StorageError.PreconditionFailed("If-Match ETag precondition failed.", Name, key.Value));
+               }
+            }
+
+            var versionId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
+
+            await using (var delChunks = conn.CreateCommand())
+            {
+               delChunks.Transaction = tx;
+               delChunks.CommandText = "DELETE FROM beskar_blob_chunks WHERE blob_key = $key;";
+               delChunks.Parameters.AddWithValue("$key", key.Value);
+               await delChunks.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await using (var insertChunk = conn.CreateCommand())
+            {
+               insertChunk.Transaction = tx;
+               insertChunk.CommandText = "INSERT INTO beskar_blob_chunks (blob_key, chunk_index, data) VALUES ($key, $idx, $data);";
+               var pKey = insertChunk.Parameters.Add("$key", SqliteType.Text);
+               var pIdx = insertChunk.Parameters.Add("$idx", SqliteType.Integer);
+               var pData = insertChunk.Parameters.Add("$data", SqliteType.Blob);
+               pKey.Value = key.Value;
+
+               if (stagedChunks is not null)
+               {
+                  for (var i = 0; i < stagedChunks.Count; i++)
+                  {
+                     pIdx.Value = i;
+                     pData.Value = stagedChunks[i];
+                     await insertChunk.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                  }
+               }
+               else if (spillFile is not null)
+               {
+                  var chunkIndex = 0;
+
+                  while (true)
+                  {
+                     var filled = await ReadFullChunkAsync(spillFile, chunkOwner.Memory, ct).ConfigureAwait(false);
+
+                     if (filled == 0)
+                     {
+                        break;
+                     }
+
+                     pIdx.Value = chunkIndex++;
+                     pData.Value = chunkOwner.Span[..filled].ToArray();
+                     await insertChunk.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                  }
+               }
+            }
+
+            var createdTicks = existing?.CreatedAtUtc.UtcTicks ?? nowTicks;
+
+            await using (var upsert = conn.CreateCommand())
+            {
+               upsert.Transaction = tx;
+               upsert.CommandText = """
+                  INSERT INTO beskar_blob_entries
+                     (blob_key, content_length, chunk_size, content_type, etag, sha256_hex,
+                      created_utc_ticks, modified_utc_ticks, expires_utc_ticks,
+                      cache_control, content_disposition, content_encoding, tier,
+                      version_id, custom_metadata, tags)
+                  VALUES
+                     ($key, $len, $chunkSize, $ct, $etag, $sha,
+                      $created, $modified, $expires,
+                      $cc, $cd, $ce, $tier,
+                      $ver, $meta, $tags)
+                  ON CONFLICT(blob_key) DO UPDATE SET
+                     content_length = excluded.content_length,
+                     chunk_size = excluded.chunk_size,
+                     content_type = excluded.content_type,
+                     etag = excluded.etag,
+                     sha256_hex = excluded.sha256_hex,
+                     created_utc_ticks = excluded.created_utc_ticks,
+                     modified_utc_ticks = excluded.modified_utc_ticks,
+                     expires_utc_ticks = excluded.expires_utc_ticks,
+                     cache_control = excluded.cache_control,
+                     content_disposition = excluded.content_disposition,
+                     content_encoding = excluded.content_encoding,
+                     tier = excluded.tier,
+                     version_id = excluded.version_id,
+                     custom_metadata = excluded.custom_metadata,
+                     tags = excluded.tags;
+                  """;
+
+               upsert.Parameters.AddWithValue("$key", key.Value);
+               upsert.Parameters.AddWithValue("$len", totalBytes);
+               upsert.Parameters.AddWithValue("$chunkSize", _chunkSize);
+               upsert.Parameters.AddWithValue("$ct", contentType);
+               upsert.Parameters.AddWithValue("$etag", etag);
+               upsert.Parameters.AddWithValue("$sha", shaHex);
+               upsert.Parameters.AddWithValue("$created", createdTicks);
+               upsert.Parameters.AddWithValue("$modified", nowTicks);
+               upsert.Parameters.AddWithValue("$expires", opts.ExpiresAtUtc is null ? DBNull.Value : opts.ExpiresAtUtc.Value.UtcTicks);
+               upsert.Parameters.AddWithValue("$cc", (object?)opts.CacheControl ?? DBNull.Value);
+               upsert.Parameters.AddWithValue("$cd", (object?)opts.ContentDisposition ?? DBNull.Value);
+               upsert.Parameters.AddWithValue("$ce", (int)opts.ContentEncoding);
+               upsert.Parameters.AddWithValue("$tier", (int)opts.Tier);
+               upsert.Parameters.AddWithValue("$ver", versionId);
+               upsert.Parameters.AddWithValue("$meta", metaBytes);
+               upsert.Parameters.AddWithValue("$tags", tagBytes);
+
+               await upsert.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+
+            return new(new BlobMetadata
+            {
+               Key = key,
+               StoreName = Name,
+               ContentLength = totalBytes,
+               ContentType = contentType,
+               ETag = etag,
+               Sha256Hex = shaHex,
+               CreatedAtUtc = new DateTimeOffset(createdTicks, TimeSpan.Zero),
+               LastModifiedUtc = now,
+               ExpiresAtUtc = opts.ExpiresAtUtc,
+               CacheControl = opts.CacheControl,
+               ContentDisposition = opts.ContentDisposition,
+               ContentEncoding = opts.ContentEncoding,
+               Tier = opts.Tier,
+               VersionId = versionId,
+               CustomMetadata = opts.CustomMetadata is { Count: > 0 }
+                  ? new Dictionary<string, string>(opts.CustomMetadata, StringComparer.Ordinal)
+                  : ReadOnlyDictionary<string, string>.Empty,
+               Tags = opts.Tags is { Count: > 0 }
+                  ? new Dictionary<string, string>(opts.Tags, StringComparer.Ordinal)
+                  : ReadOnlyDictionary<string, string>.Empty
+            });
+         }
+         catch (Exception ex) when (ex is not OperationCanceledException)
+         {
+            return new(StorageError.BackendUnavailable("SQLite blob write failed.", Name, key.Value, ex));
+         }
+         finally
+         {
+            _writeGate.Release();
+         }
       }
       finally
       {
-         _writeGate.Release();
+         if (spillFile is not null)
+         {
+            await spillFile.DisposeAsync().ConfigureAwait(false);
+         }
       }
    }
 
@@ -329,19 +441,21 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
 
       var opts = options ?? BlobReadOptions.Default;
       SqliteConnection? conn = null;
+      SqliteTransaction? tx = null;
       SqliteCommand? cmd = null;
       SqliteDataReader? reader = null;
 
       try
       {
          conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+         tx = conn.BeginTransaction(IsolationLevel.ReadCommitted, deferred: true);
 
          var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
-         var entry = await ReadEntryWithChunkSizeAsync(conn, null, key.Value, nowTicks, ct).ConfigureAwait(false);
+         var entry = await ReadEntryWithChunkSizeAsync(conn, tx, key.Value, nowTicks, ct).ConfigureAwait(false);
 
          if (entry is null)
          {
-            await conn.DisposeAsync().ConfigureAwait(false);
+            await DisposeReadResourcesAsync(reader, cmd, tx, conn).ConfigureAwait(false);
             return new(StorageError.NotFound($"Blob '{key.Value}' was not found.", Name, key.Value));
          }
 
@@ -352,14 +466,8 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
 
          if (hasIfMatch && !StorageHeaderSanitizer.ETagMatches(opts.IfMatchETag, meta.ETag, strongComparison: true))
          {
-            await conn.DisposeAsync().ConfigureAwait(false);
+            await DisposeReadResourcesAsync(reader, cmd, tx, conn).ConfigureAwait(false);
             return new(StorageError.PreconditionFailed("If-Match ETag did not match.", Name, key.Value));
-         }
-
-         if (hasIfNoneMatch && StorageHeaderSanitizer.ETagMatches(opts.IfNoneMatchETag, meta.ETag))
-         {
-            await conn.DisposeAsync().ConfigureAwait(false);
-            return new(BlobReadResult.CreateNotModified(meta));
          }
 
          var (datePrecondFailed, dateNotModified) = StorageHeaderSanitizer.EvaluateConditionalDates(
@@ -371,13 +479,19 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
 
          if (datePrecondFailed)
          {
-            await conn.DisposeAsync().ConfigureAwait(false);
+            await DisposeReadResourcesAsync(reader, cmd, tx, conn).ConfigureAwait(false);
             return new(StorageError.PreconditionFailed("If-Unmodified-Since precondition failed.", Name, key.Value));
+         }
+
+         if (hasIfNoneMatch && StorageHeaderSanitizer.ETagMatches(opts.IfNoneMatchETag, meta.ETag))
+         {
+            await DisposeReadResourcesAsync(reader, cmd, tx, conn).ConfigureAwait(false);
+            return new(BlobReadResult.CreateNotModified(meta));
          }
 
          if (dateNotModified)
          {
-            await conn.DisposeAsync().ConfigureAwait(false);
+            await DisposeReadResourcesAsync(reader, cmd, tx, conn).ConfigureAwait(false);
             return new(BlobReadResult.CreateNotModified(meta));
          }
 
@@ -391,7 +505,7 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
 
          if (rangeResult.Failed)
          {
-            await conn.DisposeAsync().ConfigureAwait(false);
+            await DisposeReadResourcesAsync(reader, cmd, tx, conn).ConfigureAwait(false);
             return new(rangeResult.Error);
          }
 
@@ -400,7 +514,7 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
 
          if (length == 0)
          {
-            await conn.DisposeAsync().ConfigureAwait(false);
+            await DisposeReadResourcesAsync(reader, cmd, tx, conn).ConfigureAwait(false);
             return new(new BlobReadResult(meta, Stream.Null, isPartial, start, end, meta.ContentLength));
          }
 
@@ -409,6 +523,7 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
          var skipInitial = (int)(start % storedChunkSize);
 
          cmd = conn.CreateCommand();
+         cmd.Transaction = tx;
          cmd.CommandText = """
             SELECT data
             FROM beskar_blob_chunks
@@ -421,25 +536,12 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
          cmd.Parameters.AddWithValue("$last", lastChunk);
 
          reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-         var stream = new SqliteChunkedReadStream(conn, cmd, reader, length, skipInitial);
+         var stream = new SqliteChunkedReadStream(conn, tx, cmd, reader, length, skipInitial);
          return new(new BlobReadResult(meta, stream, isPartial, start, end, meta.ContentLength));
       }
       catch (Exception ex)
       {
-         if (reader is not null)
-         {
-            await reader.DisposeAsync().ConfigureAwait(false);
-         }
-
-         if (cmd is not null)
-         {
-            await cmd.DisposeAsync().ConfigureAwait(false);
-         }
-
-         if (conn is not null)
-         {
-            await conn.DisposeAsync().ConfigureAwait(false);
-         }
+         await DisposeReadResourcesAsync(reader, cmd, tx, conn).ConfigureAwait(false);
 
          if (ex is OperationCanceledException)
          {
@@ -621,7 +723,7 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
             }
             else
             {
-               cmd.Parameters.AddWithValue("$prefixLen", prefix.Length);
+               cmd.Parameters.AddWithValue("$prefixLen", CountUnicodeScalars(prefix));
             }
          }
 
@@ -846,9 +948,9 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
 
          return new BlobStoreHealth(Name, ProviderKind, IsHealthy: true, Capabilities, _timeProvider.GetElapsedTime(start), BlobCountEstimate: count, UsedBytesEstimate: bytes);
       }
-      catch (Exception ex)
+      catch (Exception ex) when (ex is not OperationCanceledException)
       {
-         return new BlobStoreHealth(Name, ProviderKind, IsHealthy: false, Capabilities, _timeProvider.GetElapsedTime(start), ex.Message);
+         return new BlobStoreHealth(Name, ProviderKind, IsHealthy: false, Capabilities, _timeProvider.GetElapsedTime(start), "SQLite health check failed.");
       }
    }
 
@@ -868,17 +970,32 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
       var opts = options ?? BlobPutOptions.Default;
 
       if (!StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.CacheControl)
-         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.ContentDisposition))
+         || !StorageHeaderSanitizer.IsSafeOptionalHeaderValue(opts.ContentDisposition)
+         || !StorageHeaderSanitizer.IsSafeOptionalContentType(opts.ContentType))
       {
-         return new(StorageError.InvalidArgument("HTTP headers must not contain CR or LF characters.", Name, key.Value));
+         return new(StorageError.InvalidArgument("HTTP headers must not contain CR, LF, or invalid control characters.", Name, key.Value));
+      }
+
+      if (opts.MaxBytes is <= 0)
+      {
+         return new(StorageError.InvalidArgument("MaxBytes must be greater than zero.", Name, key.Value));
+      }
+
+      if (!SqliteMetadataCodec.TryEncode(opts.CustomMetadata, out var metaBytes, out var metaError))
+      {
+         return new(StorageError.InvalidArgument(metaError ?? "Invalid custom metadata.", Name, key.Value));
+      }
+
+      if (!SqliteMetadataCodec.TryEncode(opts.Tags, out var tagBytes, out var tagError))
+      {
+         return new(StorageError.InvalidArgument(tagError ?? "Invalid tags.", Name, key.Value));
       }
 
       var uploadId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
       var now = _timeProvider.GetUtcNow();
       var expires = now.AddHours(24);
       var contentType = opts.ContentType ?? MagicMimeInspector.GetMimeTypeForExtension(key.AsSpan());
-      var metaBytes = SqliteMetadataCodec.Encode(opts.CustomMetadata);
-      var tagBytes = SqliteMetadataCodec.Encode(opts.Tags);
+      var allowedMimeBytes = SqliteMetadataCodec.EncodeStringList(opts.AllowedMimeTypes);
 
       await _writeGate.WaitAsync(ct).ConfigureAwait(false);
 
@@ -890,8 +1007,9 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
             INSERT INTO beskar_blob_multipart_sessions
                (upload_id, blob_key, content_type, cache_control, content_disposition,
                 content_encoding, tier, blob_expires_utc_ticks, custom_metadata, tags,
-                verify_magic, initiated_utc_ticks, expires_utc_ticks)
-            VALUES ($id, $key, $ct, $cc, $cd, $ce, $tier, $blobExp, $meta, $tags, $verify, $init, $exp);
+                verify_magic, initiated_utc_ticks, expires_utc_ticks,
+                write_mode, if_match_etag, expected_sha256_hex, max_bytes, allowed_mime_types)
+            VALUES ($id, $key, $ct, $cc, $cd, $ce, $tier, $blobExp, $meta, $tags, $verify, $init, $exp, $wm, $im, $sha, $maxBytes, $allowedMimes);
             """;
 
          cmd.Parameters.AddWithValue("$id", uploadId);
@@ -907,6 +1025,11 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
          cmd.Parameters.AddWithValue("$verify", opts.VerifyMagicBytes ? 1 : 0);
          cmd.Parameters.AddWithValue("$init", now.UtcTicks);
          cmd.Parameters.AddWithValue("$exp", expires.UtcTicks);
+         cmd.Parameters.AddWithValue("$wm", (int)opts.WriteMode);
+         cmd.Parameters.AddWithValue("$im", (object?)opts.IfMatchETag ?? DBNull.Value);
+         cmd.Parameters.AddWithValue("$sha", (object?)opts.ExpectedSha256Hex ?? DBNull.Value);
+         cmd.Parameters.AddWithValue("$maxBytes", opts.MaxBytes is null ? DBNull.Value : opts.MaxBytes.Value);
+         cmd.Parameters.AddWithValue("$allowedMimes", allowedMimeBytes);
          await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
          return new(new MultipartUploadSession(uploadId, Name, key, contentType, now, expires));
@@ -932,32 +1055,50 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
       ObjectDisposedException.ThrowIf(_disposed, this);
       ArgumentNullException.ThrowIfNull(content);
 
+      if (string.IsNullOrWhiteSpace(uploadId))
+      {
+         return new(StorageError.InvalidArgument("Upload ID must not be empty.", Name, key.Value));
+      }
+
+      if (key.IsEmpty)
+      {
+         return new(StorageError.InvalidKey("Blob key must not be empty."));
+      }
+
       if (partNumber is < 1 or > 10_000)
       {
          return new(StorageError.InvalidArgument("Part number must be between 1 and 10000.", Name, key.Value));
       }
 
       var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
+      var effectiveMaxBytes = _options.MaxBlobBytes;
 
       try
       {
          await using (var preConn = await OpenConnectionAsync(ct).ConfigureAwait(false))
          {
             await using var preCheck = preConn.CreateCommand();
-            preCheck.CommandText = "SELECT expires_utc_ticks FROM beskar_blob_multipart_sessions WHERE upload_id = $id AND blob_key = $key;";
+            preCheck.CommandText = "SELECT expires_utc_ticks, max_bytes FROM beskar_blob_multipart_sessions WHERE upload_id = $id AND blob_key = $key;";
             preCheck.Parameters.AddWithValue("$id", uploadId);
             preCheck.Parameters.AddWithValue("$key", key.Value);
-            var expObj = await preCheck.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            await using var preReader = await preCheck.ExecuteReaderAsync(ct).ConfigureAwait(false);
 
-            if (expObj is null or DBNull)
+            if (!await preReader.ReadAsync(ct).ConfigureAwait(false))
             {
                return new(StorageError.NotFound($"Multipart upload '{uploadId}' was not found.", Name, key.Value));
             }
 
-            if (Convert.ToInt64(expObj, CultureInfo.InvariantCulture) <= nowTicks)
+            if (preReader.GetInt64(0) <= nowTicks)
             {
+               await preReader.DisposeAsync().ConfigureAwait(false);
+               await preConn.DisposeAsync().ConfigureAwait(false);
                await AbortMultipartUploadAsync(uploadId, key, ct).ConfigureAwait(false);
                return new(StorageError.NotFound($"Multipart upload '{uploadId}' has expired.", Name, key.Value));
+            }
+
+            if (!preReader.IsDBNull(1))
+            {
+               effectiveMaxBytes = Math.Min(preReader.GetInt64(1), _options.MaxBlobBytes);
             }
          }
       }
@@ -972,7 +1113,9 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
 
       while (true)
       {
-         var read = await content.ReadAsync(chunkOwner.Memory, ct).ConfigureAwait(false);
+         var remaining = effectiveMaxBytes - totalRead;
+         var toRead = remaining >= chunkOwner.Length ? chunkOwner.Length : (int)remaining + 1;
+         var read = await content.ReadAsync(chunkOwner.Memory[..toRead], ct).ConfigureAwait(false);
 
          if (read == 0)
          {
@@ -981,10 +1124,10 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
 
          totalRead += read;
 
-         if (totalRead > _options.MaxBlobBytes)
+         if (totalRead > effectiveMaxBytes)
          {
             return new(StorageError.PayloadTooLarge(
-               $"Multipart part exceeds maximum blob size of {_options.MaxBlobBytes.ToString(CultureInfo.InvariantCulture)} bytes.",
+               $"Multipart part exceeds maximum blob size of {effectiveMaxBytes.ToString(CultureInfo.InvariantCulture)} bytes.",
                Name,
                key.Value));
          }
@@ -1050,9 +1193,27 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
    {
       ObjectDisposedException.ThrowIf(_disposed, this);
 
+      if (string.IsNullOrWhiteSpace(uploadId))
+      {
+         return new(StorageError.InvalidArgument("Upload ID must not be empty.", Name, key.Value));
+      }
+
+      if (key.IsEmpty)
+      {
+         return new(StorageError.InvalidKey("Blob key must not be empty."));
+      }
+
       if (parts is null || parts.Count == 0)
       {
          return new(StorageError.InvalidArgument("At least one part is required.", Name, key.Value));
+      }
+
+      for (var i = 0; i < parts.Count; i++)
+      {
+         if (parts[i] is null || parts[i].PartNumber is < 1 or > 10_000)
+         {
+            return new(StorageError.InvalidArgument("All multipart part descriptors must be non-null with part numbers between 1 and 10000.", Name, key.Value));
+         }
       }
 
       string? contentType;
@@ -1064,121 +1225,175 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
       IReadOnlyDictionary<string, string> customMetadata;
       IReadOnlyDictionary<string, string> tags;
       bool verifyMagic;
-      using var assembled = new MemoryStream();
+      BlobWriteMode writeMode;
+      string? ifMatchETag;
+      string? expectedSha256Hex;
+      long? sessionMaxBytes;
+      IReadOnlyList<string>? allowedMimeTypes;
+      MemoryStream? memAssembled = new();
+      FileStream? spillAssembled = null;
       var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
 
       try
       {
-         await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
-         await using var sessCmd = conn.CreateCommand();
-         sessCmd.CommandText = """
-            SELECT content_type, cache_control, content_disposition,
-                   content_encoding, tier, blob_expires_utc_ticks, custom_metadata, tags,
-                   verify_magic, expires_utc_ticks
-            FROM beskar_blob_multipart_sessions
-            WHERE upload_id = $id AND blob_key = $key;
-            """;
-         sessCmd.Parameters.AddWithValue("$id", uploadId);
-         sessCmd.Parameters.AddWithValue("$key", key.Value);
-
-         await using (var sr = await sessCmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+         try
          {
-            if (!await sr.ReadAsync(ct).ConfigureAwait(false))
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var sessCmd = conn.CreateCommand();
+            sessCmd.CommandText = """
+               SELECT content_type, cache_control, content_disposition,
+                      content_encoding, tier, blob_expires_utc_ticks, custom_metadata, tags,
+                      verify_magic, expires_utc_ticks,
+                      write_mode, if_match_etag, expected_sha256_hex, max_bytes, allowed_mime_types
+               FROM beskar_blob_multipart_sessions
+               WHERE upload_id = $id AND blob_key = $key;
+               """;
+            sessCmd.Parameters.AddWithValue("$id", uploadId);
+            sessCmd.Parameters.AddWithValue("$key", key.Value);
+
+            await using (var sr = await sessCmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
             {
-               return new(StorageError.NotFound($"Multipart upload '{uploadId}' was not found.", Name, key.Value));
+               if (!await sr.ReadAsync(ct).ConfigureAwait(false))
+               {
+                  return new(StorageError.NotFound($"Multipart upload '{uploadId}' was not found.", Name, key.Value));
+               }
+
+               if (sr.GetInt64(9) <= nowTicks)
+               {
+                  await sr.DisposeAsync().ConfigureAwait(false);
+                  await conn.DisposeAsync().ConfigureAwait(false);
+                  await AbortMultipartUploadAsync(uploadId, key, ct).ConfigureAwait(false);
+                  return new(StorageError.NotFound($"Multipart upload '{uploadId}' has expired.", Name, key.Value));
+               }
+
+               contentType = sr.GetString(0);
+               cacheControl = sr.IsDBNull(1) ? null : sr.GetString(1);
+               contentDisposition = sr.IsDBNull(2) ? null : sr.GetString(2);
+               contentEncoding = (ContentCompression)sr.GetInt32(3);
+               tier = (StorageTier)sr.GetInt32(4);
+               blobExpires = sr.IsDBNull(5) ? null : new DateTimeOffset(sr.GetInt64(5), TimeSpan.Zero);
+               customMetadata = SqliteMetadataCodec.Decode((byte[])sr.GetValue(6));
+               tags = SqliteMetadataCodec.Decode((byte[])sr.GetValue(7));
+               verifyMagic = sr.GetInt32(8) == 1;
+               writeMode = (BlobWriteMode)sr.GetInt32(10);
+               ifMatchETag = sr.IsDBNull(11) ? null : sr.GetString(11);
+               expectedSha256Hex = sr.IsDBNull(12) ? null : sr.GetString(12);
+               sessionMaxBytes = sr.IsDBNull(13) ? null : sr.GetInt64(13);
+               allowedMimeTypes = SqliteMetadataCodec.DecodeStringList((byte[])sr.GetValue(14));
             }
 
-            if (sr.GetInt64(9) <= nowTicks)
-            {
-               await AbortMultipartUploadAsync(uploadId, key, ct).ConfigureAwait(false);
-               return new(StorageError.NotFound($"Multipart upload '{uploadId}' has expired.", Name, key.Value));
-            }
+            var effectiveMaxBytes = Math.Min(sessionMaxBytes ?? _options.MaxBlobBytes, _options.MaxBlobBytes);
+            var ordered = new List<MultipartPartInfo>(parts);
+            ordered.Sort(static (a, b) => a.PartNumber.CompareTo(b.PartNumber));
 
-            contentType = sr.GetString(0);
-            cacheControl = sr.IsDBNull(1) ? null : sr.GetString(1);
-            contentDisposition = sr.IsDBNull(2) ? null : sr.GetString(2);
-            contentEncoding = (ContentCompression)sr.GetInt32(3);
-            tier = (StorageTier)sr.GetInt32(4);
-            blobExpires = sr.IsDBNull(5) ? null : new DateTimeOffset(sr.GetInt64(5), TimeSpan.Zero);
-            customMetadata = SqliteMetadataCodec.Decode((byte[])sr.GetValue(6));
-            tags = SqliteMetadataCodec.Decode((byte[])sr.GetValue(7));
-            verifyMagic = sr.GetInt32(8) == 1;
+            var seenPartNumbers = new HashSet<int>();
+            long totalAssembled = 0;
+
+            for (var i = 0; i < ordered.Count; i++)
+            {
+               var part = ordered[i];
+
+               if (!seenPartNumbers.Add(part.PartNumber))
+               {
+                  return new(StorageError.InvalidArgument($"Duplicate multipart part number {part.PartNumber.ToString(CultureInfo.InvariantCulture)}.", Name, key.Value));
+               }
+
+               await using var partCmd = conn.CreateCommand();
+               partCmd.CommandText = "SELECT etag, data FROM beskar_blob_multipart_parts WHERE upload_id = $id AND part_number = $num;";
+               partCmd.Parameters.AddWithValue("$id", uploadId);
+               partCmd.Parameters.AddWithValue("$num", part.PartNumber);
+
+               await using var pr = await partCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+
+               if (!await pr.ReadAsync(ct).ConfigureAwait(false))
+               {
+                  return new(StorageError.NotFound($"Part {part.PartNumber.ToString(CultureInfo.InvariantCulture)} is missing.", Name, key.Value));
+               }
+
+               var storedEtag = pr.GetString(0);
+
+               if (!StorageHeaderSanitizer.ExactStrongETagEquals(part.ETag, storedEtag))
+               {
+                  return new(StorageError.ChecksumMismatch($"Part {part.PartNumber.ToString(CultureInfo.InvariantCulture)} ETag mismatch.", Name, key.Value));
+               }
+
+               var partData = (byte[])pr.GetValue(1);
+               totalAssembled += partData.Length;
+
+               if (totalAssembled > effectiveMaxBytes)
+               {
+                  return new(StorageError.PayloadTooLarge(
+                     $"Assembled multipart payload exceeds maximum size of {effectiveMaxBytes.ToString(CultureInfo.InvariantCulture)} bytes.",
+                     Name,
+                     key.Value));
+               }
+
+               if (spillAssembled is null && memAssembled is not null && totalAssembled > SpoolMemoryThresholdBytes)
+               {
+                  var spillPath = Path.Combine(Path.GetTempPath(), $"beskar-sqlite-mp-{Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture)}.tmp");
+                  spillAssembled = new FileStream(spillPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.Asynchronous | FileOptions.DeleteOnClose);
+                  memAssembled.Position = 0;
+                  await memAssembled.CopyToAsync(spillAssembled, ct).ConfigureAwait(false);
+                  memAssembled.Dispose();
+                  memAssembled = null;
+               }
+
+               if (spillAssembled is not null)
+               {
+                  await spillAssembled.WriteAsync(partData, ct).ConfigureAwait(false);
+               }
+               else if (memAssembled is not null)
+               {
+                  memAssembled.Write(partData, 0, partData.Length);
+               }
+            }
+         }
+         catch (Exception ex) when (ex is not OperationCanceledException)
+         {
+            return new(StorageError.BackendUnavailable("SQLite multipart assembly failed.", Name, key.Value, ex));
          }
 
-         var ordered = new List<MultipartPartInfo>(parts);
-         ordered.Sort(static (a, b) => a.PartNumber.CompareTo(b.PartNumber));
+         Stream assembledStream = spillAssembled is not null
+            ? spillAssembled
+            : memAssembled is not null
+               ? memAssembled
+               : Stream.Null;
+         assembledStream.Position = 0;
 
-         var seenPartNumbers = new HashSet<int>();
-         long totalAssembled = 0;
-
-         for (var i = 0; i < ordered.Count; i++)
+         var putRes = await PutAsync(key, assembledStream, new BlobPutOptions
          {
-            var part = ordered[i];
+            ContentType = contentType,
+            CacheControl = cacheControl,
+            ContentDisposition = contentDisposition,
+            ContentEncoding = contentEncoding,
+            Tier = tier,
+            ExpiresAtUtc = blobExpires,
+            CustomMetadata = customMetadata,
+            Tags = tags,
+            VerifyMagicBytes = verifyMagic,
+            WriteMode = writeMode,
+            IfMatchETag = ifMatchETag,
+            ExpectedSha256Hex = expectedSha256Hex,
+            MaxBytes = sessionMaxBytes,
+            AllowedMimeTypes = allowedMimeTypes
+         }, ct).ConfigureAwait(false);
 
-            if (!seenPartNumbers.Add(part.PartNumber))
-            {
-               return new(StorageError.InvalidArgument($"Duplicate multipart part number {part.PartNumber.ToString(CultureInfo.InvariantCulture)}.", Name, key.Value));
-            }
+         if (putRes.HasValue)
+         {
+            await AbortMultipartUploadAsync(uploadId, key, CancellationToken.None).ConfigureAwait(false);
+         }
 
-            await using var partCmd = conn.CreateCommand();
-            partCmd.CommandText = "SELECT etag, data FROM beskar_blob_multipart_parts WHERE upload_id = $id AND part_number = $num;";
-            partCmd.Parameters.AddWithValue("$id", uploadId);
-            partCmd.Parameters.AddWithValue("$num", part.PartNumber);
+         return putRes;
+      }
+      finally
+      {
+         memAssembled?.Dispose();
 
-            await using var pr = await partCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-
-            if (!await pr.ReadAsync(ct).ConfigureAwait(false))
-            {
-               return new(StorageError.NotFound($"Part {part.PartNumber.ToString(CultureInfo.InvariantCulture)} is missing.", Name, key.Value));
-            }
-
-            var storedEtag = pr.GetString(0);
-
-            if (!StorageHeaderSanitizer.ETagMatches(part.ETag, storedEtag))
-            {
-               return new(StorageError.ChecksumMismatch($"Part {part.PartNumber.ToString(CultureInfo.InvariantCulture)} ETag mismatch.", Name, key.Value));
-            }
-
-            var partData = (byte[])pr.GetValue(1);
-            totalAssembled += partData.Length;
-
-            if (totalAssembled > _options.MaxBlobBytes)
-            {
-               return new(StorageError.PayloadTooLarge(
-                  $"Assembled multipart payload exceeds maximum size of {_options.MaxBlobBytes.ToString(CultureInfo.InvariantCulture)} bytes.",
-                  Name,
-                  key.Value));
-            }
-
-            assembled.Write(partData, 0, partData.Length);
+         if (spillAssembled is not null)
+         {
+            await spillAssembled.DisposeAsync().ConfigureAwait(false);
          }
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
-      {
-         return new(StorageError.BackendUnavailable("SQLite multipart assembly failed.", Name, key.Value, ex));
-      }
-
-      assembled.Position = 0;
-
-      var putRes = await PutAsync(key, assembled, new BlobPutOptions
-      {
-         ContentType = contentType,
-         CacheControl = cacheControl,
-         ContentDisposition = contentDisposition,
-         ContentEncoding = contentEncoding,
-         Tier = tier,
-         ExpiresAtUtc = blobExpires,
-         CustomMetadata = customMetadata,
-         Tags = tags,
-         VerifyMagicBytes = verifyMagic
-      }, ct).ConfigureAwait(false);
-
-      if (putRes.HasValue)
-      {
-         await AbortMultipartUploadAsync(uploadId, key, ct).ConfigureAwait(false);
-      }
-
-      return putRes;
    }
 
    /// <inheritdoc />
@@ -1186,16 +1401,48 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
    {
       ObjectDisposedException.ThrowIf(_disposed, this);
 
+      if (string.IsNullOrWhiteSpace(uploadId))
+      {
+         return new(StorageError.InvalidArgument("Upload ID must not be empty.", Name, key.Value));
+      }
+
+      if (key.IsEmpty)
+      {
+         return new(StorageError.InvalidKey("Blob key must not be empty."));
+      }
+
       await _writeGate.WaitAsync(ct).ConfigureAwait(false);
 
       try
       {
          await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
-         await using var cmd = conn.CreateCommand();
-         cmd.CommandText = "DELETE FROM beskar_blob_multipart_parts WHERE upload_id = $id; DELETE FROM beskar_blob_multipart_sessions WHERE upload_id = $id AND blob_key = $key;";
-         cmd.Parameters.AddWithValue("$id", uploadId);
-         cmd.Parameters.AddWithValue("$key", key.Value);
-         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+         await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+         int deletedSessions;
+
+         await using (var delSession = conn.CreateCommand())
+         {
+            delSession.Transaction = tx;
+            delSession.CommandText = "DELETE FROM beskar_blob_multipart_sessions WHERE upload_id = $id AND blob_key = $key;";
+            delSession.Parameters.AddWithValue("$id", uploadId);
+            delSession.Parameters.AddWithValue("$key", key.Value);
+            deletedSessions = await delSession.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+         }
+
+         if (deletedSessions == 0)
+         {
+            await tx.RollbackAsync(ct).ConfigureAwait(false);
+            return new(StorageError.NotFound($"Multipart upload '{uploadId}' was not found for key '{key.Value}'.", Name, key.Value));
+         }
+
+         await using (var delParts = conn.CreateCommand())
+         {
+            delParts.Transaction = tx;
+            delParts.CommandText = "DELETE FROM beskar_blob_multipart_parts WHERE upload_id = $id;";
+            delParts.Parameters.AddWithValue("$id", uploadId);
+            await delParts.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+         }
+
+         await tx.CommitAsync(ct).ConfigureAwait(false);
          return new();
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
@@ -1268,6 +1515,7 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
       }
 
       _disposed = true;
+      _inMemoryKeepAlive?.Dispose();
       _writeGate.Dispose();
    }
 
@@ -1279,8 +1527,8 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
       using var cmd = conn.CreateCommand();
       var wal = _options.EnableWalMode ? "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;" : string.Empty;
       cmd.CommandText = $$"""
-         {{wal}}
          PRAGMA busy_timeout=5000;
+         {{wal}}
          CREATE TABLE IF NOT EXISTS beskar_blob_entries (
             blob_key TEXT PRIMARY KEY NOT NULL,
             content_length INTEGER NOT NULL,
@@ -1319,7 +1567,12 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
             tags BLOB NOT NULL DEFAULT X'',
             verify_magic INTEGER NOT NULL,
             initiated_utc_ticks INTEGER NOT NULL,
-            expires_utc_ticks INTEGER NOT NULL
+            expires_utc_ticks INTEGER NOT NULL,
+            write_mode INTEGER NOT NULL DEFAULT 0,
+            if_match_etag TEXT NULL,
+            expected_sha256_hex TEXT NULL,
+            max_bytes INTEGER NULL,
+            allowed_mime_types BLOB NOT NULL DEFAULT X''
          );
          CREATE TABLE IF NOT EXISTS beskar_blob_multipart_parts (
             upload_id TEXT NOT NULL,
@@ -1332,6 +1585,42 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
          """;
 
       cmd.ExecuteNonQuery();
+      EnsureMultipartSessionColumns(conn);
+   }
+
+   private static void EnsureMultipartSessionColumns(SqliteConnection conn)
+   {
+      var existingCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+      using (var info = conn.CreateCommand())
+      {
+         info.CommandText = "PRAGMA table_info(beskar_blob_multipart_sessions);";
+         using var reader = info.ExecuteReader();
+
+         while (reader.Read())
+         {
+            existingCols.Add(reader.GetString(1));
+         }
+      }
+
+      Span<(string Name, string Sql)> migrations =
+      [
+         ("write_mode", "ALTER TABLE beskar_blob_multipart_sessions ADD COLUMN write_mode INTEGER NOT NULL DEFAULT 0;"),
+         ("if_match_etag", "ALTER TABLE beskar_blob_multipart_sessions ADD COLUMN if_match_etag TEXT NULL;"),
+         ("expected_sha256_hex", "ALTER TABLE beskar_blob_multipart_sessions ADD COLUMN expected_sha256_hex TEXT NULL;"),
+         ("max_bytes", "ALTER TABLE beskar_blob_multipart_sessions ADD COLUMN max_bytes INTEGER NULL;"),
+         ("allowed_mime_types", "ALTER TABLE beskar_blob_multipart_sessions ADD COLUMN allowed_mime_types BLOB NOT NULL DEFAULT X'';")
+      ];
+
+      for (var i = 0; i < migrations.Length; i++)
+      {
+         if (!existingCols.Contains(migrations[i].Name))
+         {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = migrations[i].Sql;
+            alter.ExecuteNonQuery();
+         }
+      }
    }
 
    private async ValueTask<SqliteConnection> OpenConnectionAsync(CancellationToken ct)
@@ -1342,7 +1631,9 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
       {
          await conn.OpenAsync(ct).ConfigureAwait(false);
          await using var pragma = conn.CreateCommand();
-         pragma.CommandText = "PRAGMA busy_timeout=5000;";
+         pragma.CommandText = _options.EnableWalMode
+            ? "PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;"
+            : "PRAGMA busy_timeout=5000;";
          await pragma.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
          return conn;
       }
@@ -1350,6 +1641,48 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
       {
          await conn.DisposeAsync().ConfigureAwait(false);
          throw;
+      }
+   }
+
+   private static async ValueTask DisposeReadResourcesAsync(
+      SqliteDataReader? reader,
+      SqliteCommand? cmd,
+      SqliteTransaction? tx,
+      SqliteConnection? conn)
+   {
+      try
+      {
+         if (reader is not null)
+         {
+            await reader.DisposeAsync().ConfigureAwait(false);
+         }
+      }
+      finally
+      {
+         try
+         {
+            if (cmd is not null)
+            {
+               await cmd.DisposeAsync().ConfigureAwait(false);
+            }
+         }
+         finally
+         {
+            try
+            {
+               if (tx is not null)
+               {
+                  await tx.DisposeAsync().ConfigureAwait(false);
+               }
+            }
+            finally
+            {
+               if (conn is not null)
+               {
+                  await conn.DisposeAsync().ConfigureAwait(false);
+               }
+            }
+         }
       }
    }
 
@@ -1502,8 +1835,20 @@ public sealed class SqliteBlobStore : IMultipartBlobStore, ISweepableBlobStore, 
       {
          cmd.CommandText = $"{deleteStatement} WHERE blob_key >= $prefix AND substr(blob_key, 1, $prefixLen) = $prefix;";
          cmd.Parameters.AddWithValue("$prefix", prefix);
-         cmd.Parameters.AddWithValue("$prefixLen", prefix.Length);
+         cmd.Parameters.AddWithValue("$prefixLen", CountUnicodeScalars(prefix));
       }
+   }
+
+   private static int CountUnicodeScalars(string value)
+   {
+      var count = 0;
+
+      foreach (var _ in value.EnumerateRunes())
+      {
+         count++;
+      }
+
+      return count;
    }
 
    private static string BuildListWhereClause(string prefix, bool hasUpper, string? cursor, bool hasDelimiter)
