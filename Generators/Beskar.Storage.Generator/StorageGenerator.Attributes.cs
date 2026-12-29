@@ -63,6 +63,8 @@ public sealed partial class StorageGenerator
 
    internal static string EscapeIdentifier(string identifier)
       => SyntaxFacts.GetKeywordKind(identifier) != SyntaxKind.None
+         || SyntaxFacts.GetContextualKeywordKind(identifier) != SyntaxKind.None
+         || string.Equals(identifier, "extension", StringComparison.Ordinal)
          ? $"@{identifier}"
          : identifier;
 

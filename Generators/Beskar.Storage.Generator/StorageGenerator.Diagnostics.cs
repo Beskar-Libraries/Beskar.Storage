@@ -86,6 +86,22 @@ public sealed partial class StorageGenerator
       defaultSeverity: DiagnosticSeverity.Error,
       isEnabledByDefault: true);
 
+   internal static readonly DiagnosticDescriptor InvalidBucketCacheControl = new(
+      id: "BSST011",
+      title: "Invalid bucket Cache-Control header",
+      messageFormat: "Storage bucket '{0}' has an unsafe DefaultCacheControl value containing forbidden control or non-ASCII characters",
+      category: Category,
+      defaultSeverity: DiagnosticSeverity.Error,
+      isEnabledByDefault: true);
+
+   internal static readonly DiagnosticDescriptor MemberNameCollision = new(
+      id: "BSST012",
+      title: "Generated storage member name collision",
+      messageFormat: "Generated identifier '{0}' collides with enclosing or reserved member name on '{1}'",
+      category: Category,
+      defaultSeverity: DiagnosticSeverity.Error,
+      isEnabledByDefault: true);
+
    private static readonly Dictionary<string, DiagnosticDescriptor> DiagnosticsMap = new(StringComparer.Ordinal)
    {
       [TypeMustBePartial.Id] = TypeMustBePartial,
@@ -97,6 +113,8 @@ public sealed partial class StorageGenerator
       [GenericCatalogNotSupported.Id] = GenericCatalogNotSupported,
       [FileLocalCatalogNotSupported.Id] = FileLocalCatalogNotSupported,
       [InvalidBucketKeyPrefix.Id] = InvalidBucketKeyPrefix,
-      [InvalidBucketStoreName.Id] = InvalidBucketStoreName
+      [InvalidBucketStoreName.Id] = InvalidBucketStoreName,
+      [InvalidBucketCacheControl.Id] = InvalidBucketCacheControl,
+      [MemberNameCollision.Id] = MemberNameCollision
    };
 }

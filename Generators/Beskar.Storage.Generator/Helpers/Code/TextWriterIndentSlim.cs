@@ -97,6 +97,11 @@ internal ref struct TextWriterIndentSlim
    [MethodImpl(MethodImplOptions.AggressiveInlining)]
    public void WriteText(scoped ReadOnlySpan<char> text)
    {
+      if (text.IsEmpty)
+      {
+         return;
+      }
+
       AddIndentOnDemand();
       _buffer.Write(text);
    }

@@ -51,7 +51,7 @@ internal sealed class StorageCatalogRenderer(SourceProductionContext context, St
          writer.OpenBody();
       }
 
-      writer.WriteLineInterpolated($"{_spec.Accessibility} {_spec.Modifiers}partial class {_escapedTypeName}");
+      writer.WriteLineInterpolated($"{_spec.Accessibility} {_spec.Modifiers}partial {_spec.TypeKeyword} {_escapedTypeName}");
       writer.OpenBody();
 
       var buckets = _spec.Buckets;
@@ -87,13 +87,14 @@ internal sealed class StorageCatalogRenderer(SourceProductionContext context, St
    private static void WriteBucketClass(ref CodeTextWriter writer, in StorageBucketSpec bucket)
    {
       var className = StorageGenerator.EscapeIdentifier(bucket.PascalName);
+      var newModifier = HidesObjectMember(bucket.PascalName) ? "new " : string.Empty;
       var nameLit = StorageGenerator.EscapeStringLiteral(bucket.Name);
       var storeLit = bucket.StoreName is null ? "null" : StorageGenerator.EscapeStringLiteral(bucket.StoreName);
       var prefixLit = bucket.KeyPrefix is null ? "null" : StorageGenerator.EscapeStringLiteral(bucket.KeyPrefix);
       var cacheLit = bucket.DefaultCacheControl is null ? "null" : StorageGenerator.EscapeStringLiteral(bucket.DefaultCacheControl);
       var maxBytesLit = bucket.MaxBytes.ToString(CultureInfo.InvariantCulture);
 
-      writer.WriteLineInterpolated($"public static class {className}");
+      writer.WriteLineInterpolated($"{newModifier}public static class {className}");
       writer.OpenBody();
 
       writer.WriteLineInterpolated($"public const string BucketName = {nameLit};");
@@ -140,14 +141,15 @@ internal sealed class StorageCatalogRenderer(SourceProductionContext context, St
 
       writer.WriteLine("public static global::Beskar.Storage.Contracts.Models.BlobPutOptions CreatePutOptions(string? contentType = null, global::Beskar.Storage.Contracts.Models.BlobPutOptions? overrides = null)");
       writer.OpenBody();
-      writer.WriteLine("var baseOpts = overrides ?? global::Beskar.Storage.Contracts.Models.BlobPutOptions.Default;");
+      writer.WriteLine("global::Beskar.Storage.Contracts.Models.BlobPutOptions baseOpts = overrides ?? global::Beskar.Storage.Contracts.Models.BlobPutOptions.Default;");
       writer.WriteLine();
       writer.WriteLine("return baseOpts with");
       writer.OpenBody();
       writer.WriteLine("ContentType = contentType ?? baseOpts.ContentType,");
       writer.WriteLine("StoreName = baseOpts.StoreName ?? StoreName,");
       writer.WriteLine("MaxBytes = baseOpts.MaxBytes ?? (MaxBytes > 0 ? MaxBytes : null),");
-      writer.WriteLine("CacheControl = baseOpts.CacheControl ?? DefaultCacheControl");
+      writer.WriteLine("CacheControl = baseOpts.CacheControl ?? DefaultCacheControl,");
+      writer.WriteLine("AllowedMimeTypes = baseOpts.AllowedMimeTypes ?? (AllowedMimeTypes.Count > 0 ? AllowedMimeTypes : null)");
       writer.CloseBodySemicolon();
       writer.CloseBody();
       writer.WriteLine();
@@ -163,14 +165,15 @@ internal sealed class StorageCatalogRenderer(SourceProductionContext context, St
       writer.DownIndent();
       writer.OpenBody();
       writer.WriteLine("global::System.ArgumentNullException.ThrowIfNull(router);");
-      writer.WriteLine("var keyResult = ResolveKey(relativeKey);");
+      writer.WriteLine("global::Beskar.Memory.Results.Result<global::Beskar.Storage.Contracts.Primitives.BlobKey, global::Beskar.Storage.Contracts.Primitives.StorageError> keyResult = ResolveKey(relativeKey);");
       writer.WriteLine();
       writer.WriteLine("if (keyResult.Failed)");
       writer.OpenBody();
       writer.WriteLine("return new(keyResult.Error);");
       writer.CloseBody();
       writer.WriteLine();
-      writer.WriteLine("return await router.PutAsync(keyResult.Success, content, CreatePutOptions(contentType, overrides), StoreName, ct).ConfigureAwait(false);");
+      writer.WriteLine("global::Beskar.Storage.Contracts.Models.BlobPutOptions putOptions = CreatePutOptions(contentType, overrides);");
+      writer.WriteLine("return await router.PutAsync(keyResult.Success, content, putOptions, putOptions.StoreName, ct).ConfigureAwait(false);");
       writer.CloseBody();
       writer.WriteLine();
 
@@ -185,14 +188,15 @@ internal sealed class StorageCatalogRenderer(SourceProductionContext context, St
       writer.DownIndent();
       writer.OpenBody();
       writer.WriteLine("global::System.ArgumentNullException.ThrowIfNull(router);");
-      writer.WriteLine("var keyResult = ResolveKey(relativeKey);");
+      writer.WriteLine("global::Beskar.Memory.Results.Result<global::Beskar.Storage.Contracts.Primitives.BlobKey, global::Beskar.Storage.Contracts.Primitives.StorageError> keyResult = ResolveKey(relativeKey);");
       writer.WriteLine();
       writer.WriteLine("if (keyResult.Failed)");
       writer.OpenBody();
       writer.WriteLine("return new(keyResult.Error);");
       writer.CloseBody();
       writer.WriteLine();
-      writer.WriteLine("return await router.PutAsync(keyResult.Success, content, CreatePutOptions(contentType, overrides), StoreName, ct).ConfigureAwait(false);");
+      writer.WriteLine("global::Beskar.Storage.Contracts.Models.BlobPutOptions putOptions = CreatePutOptions(contentType, overrides);");
+      writer.WriteLine("return await router.PutAsync(keyResult.Success, content, putOptions, putOptions.StoreName, ct).ConfigureAwait(false);");
       writer.CloseBody();
       writer.WriteLine();
 
@@ -205,7 +209,7 @@ internal sealed class StorageCatalogRenderer(SourceProductionContext context, St
       writer.DownIndent();
       writer.OpenBody();
       writer.WriteLine("global::System.ArgumentNullException.ThrowIfNull(router);");
-      writer.WriteLine("var keyResult = ResolveKey(relativeKey);");
+      writer.WriteLine("global::Beskar.Memory.Results.Result<global::Beskar.Storage.Contracts.Primitives.BlobKey, global::Beskar.Storage.Contracts.Primitives.StorageError> keyResult = ResolveKey(relativeKey);");
       writer.WriteLine();
       writer.WriteLine("if (keyResult.Failed)");
       writer.OpenBody();
@@ -224,7 +228,7 @@ internal sealed class StorageCatalogRenderer(SourceProductionContext context, St
       writer.DownIndent();
       writer.OpenBody();
       writer.WriteLine("global::System.ArgumentNullException.ThrowIfNull(router);");
-      writer.WriteLine("var keyResult = ResolveKey(relativeKey);");
+      writer.WriteLine("global::Beskar.Memory.Results.Result<global::Beskar.Storage.Contracts.Primitives.BlobKey, global::Beskar.Storage.Contracts.Primitives.StorageError> keyResult = ResolveKey(relativeKey);");
       writer.WriteLine();
       writer.WriteLine("if (keyResult.Failed)");
       writer.OpenBody();
@@ -244,7 +248,7 @@ internal sealed class StorageCatalogRenderer(SourceProductionContext context, St
       writer.DownIndent();
       writer.OpenBody();
       writer.WriteLine("global::System.ArgumentNullException.ThrowIfNull(router);");
-      writer.WriteLine("var keyResult = ResolveKey(relativeKey);");
+      writer.WriteLine("global::Beskar.Memory.Results.Result<global::Beskar.Storage.Contracts.Primitives.BlobKey, global::Beskar.Storage.Contracts.Primitives.StorageError> keyResult = ResolveKey(relativeKey);");
       writer.WriteLine();
       writer.WriteLine("if (keyResult.Failed)");
       writer.OpenBody();
@@ -265,7 +269,7 @@ internal sealed class StorageCatalogRenderer(SourceProductionContext context, St
       writer.DownIndent();
       writer.OpenBody();
       writer.WriteLine("global::System.ArgumentNullException.ThrowIfNull(router);");
-      writer.WriteLine("var keyResult = ResolveKey(relativeKey);");
+      writer.WriteLine("global::Beskar.Memory.Results.Result<global::Beskar.Storage.Contracts.Primitives.BlobKey, global::Beskar.Storage.Contracts.Primitives.StorageError> keyResult = ResolveKey(relativeKey);");
       writer.WriteLine();
       writer.WriteLine("if (keyResult.Failed)");
       writer.OpenBody();
@@ -297,6 +301,7 @@ internal sealed class StorageCatalogRenderer(SourceProductionContext context, St
       {
          ref readonly var preset = ref presets[i];
          var propName = StorageGenerator.EscapeIdentifier(preset.PascalName);
+         var newModifier = HidesObjectMember(preset.PascalName) ? "new " : string.Empty;
          var nameLit = StorageGenerator.EscapeStringLiteral(preset.Name);
          var widthExpr = preset.Width > 0 ? preset.Width.ToString(CultureInfo.InvariantCulture) : "null";
          var heightExpr = preset.Height > 0 ? preset.Height.ToString(CultureInfo.InvariantCulture) : "null";
@@ -306,7 +311,7 @@ internal sealed class StorageCatalogRenderer(SourceProductionContext context, St
             ? "0d"
             : $"{preset.BlurSigma.ToString("R", CultureInfo.InvariantCulture)}d";
 
-         writer.WriteLineInterpolated($"public static global::Beskar.Storage.Contracts.Models.MediaPreset {propName} {{ get; }} = new()");
+         writer.WriteLineInterpolated($"{newModifier}public static global::Beskar.Storage.Contracts.Models.MediaPreset {propName} {{ get; }} = new()");
          writer.OpenBody();
          writer.WriteLineInterpolated($"Name = {nameLit},");
          writer.WriteLine("Transform = new global::Beskar.Storage.Contracts.Models.ImageTransformSpec");
@@ -357,4 +362,13 @@ internal sealed class StorageCatalogRenderer(SourceProductionContext context, St
 
       writer.CloseBody();
    }
+
+   private static bool HidesObjectMember(string memberName)
+      => memberName is "Equals"
+         or "GetHashCode"
+         or "GetType"
+         or "ToString"
+         or "ReferenceEquals"
+         or "MemberwiseClone"
+         or "Finalize";
 }

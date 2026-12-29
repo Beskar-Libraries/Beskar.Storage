@@ -10,6 +10,7 @@ using Beskar.Storage.S3;
 using Beskar.Storage.Security;
 using Beskar.Storage.Sqlite;
 using Beskar.Storage.Stores;
+using Microsoft.Data.Sqlite;
 
 namespace Beskar.Storage.Server;
 
@@ -27,17 +28,32 @@ internal static partial class StorageServerConfigurator
       var webHostSection = storageConfig.GetSection("WebHost");
       var options = BeskarStorageWebHostOptions.FromConfiguration(webHostSection);
 
-      var rootApiKey = storageConfig["ApiKey"];
+      var rootApiKey = NonEmpty(storageConfig["ApiKey"]);
 
-      if (string.IsNullOrEmpty(options.Api.ApiKey) && !string.IsNullOrWhiteSpace(rootApiKey))
+      if (string.IsNullOrEmpty(options.Api.ApiKey) && rootApiKey is not null)
       {
          options.Api = new StorageApiOptions
          {
             RoutePrefix = options.Api.RoutePrefix,
-            ApiKey = rootApiKey.Trim(),
-            RequireAuthForWrites = true,
+            ApiKey = rootApiKey,
+            RequireAuthForWrites = options.Api.RequireAuthForWrites,
             RequireAuthForReads = options.Api.RequireAuthForReads,
+            AllowClientMimeVerificationBypass = options.Api.AllowClientMimeVerificationBypass,
             MaxUploadBytes = options.Api.MaxUploadBytes
+         };
+      }
+
+      if (string.IsNullOrEmpty(options.Media.ApiKey) && rootApiKey is not null)
+      {
+         options.Media = new MediaEndpointOptions
+         {
+            RoutePrefix = options.Media.RoutePrefix,
+            AllowedStores = options.Media.AllowedStores,
+            DeniedStores = options.Media.DeniedStores,
+            ApiKey = rootApiKey,
+            AuthorizeAsync = options.Media.AuthorizeAsync,
+            RequireAuth = options.Media.RequireAuth,
+            RequireAuthForMediaSet = options.Media.RequireAuthForMediaSet
          };
       }
 
@@ -48,20 +64,73 @@ internal static partial class StorageServerConfigurator
       BeskarStorageBuilder storage,
       IConfiguration storageConfig,
       BeskarStorageWebHostOptions webHostOptions,
-      string dataDir)
+      string dataDir,
+      bool isDevelopment,
+      ICollection<IDisposable> shutdownDisposables)
    {
-      var publicBaseUrl = (storageConfig["PublicBaseUrl"] ?? "http://localhost:5180").TrimEnd('/');
-      var presignSecretHex = storageConfig["PresignSecretHex"] ?? DevPresignSecretHex;
-      var presignKeyBytes = Convert.FromHexString(presignSecretHex);
-      PresignKeyMaterial presignKey;
+      var publicBaseUrl = (NonEmpty(storageConfig["PublicBaseUrl"]) ?? "http://localhost:5180").TrimEnd('/');
+
+      if (!Uri.TryCreate(publicBaseUrl, UriKind.Absolute, out var publicUri)
+         || (publicUri.Scheme != Uri.UriSchemeHttp && publicUri.Scheme != Uri.UriSchemeHttps)
+         || !string.IsNullOrEmpty(publicUri.Query)
+         || !string.IsNullOrEmpty(publicUri.Fragment))
+      {
+         throw new InvalidOperationException($"Storage:PublicBaseUrl '{publicBaseUrl}' must be an absolute HTTP/HTTPS URI without query or fragment.");
+      }
+
+      var configuredPresignHex = NonEmpty(storageConfig["PresignSecretHex"]);
+      var presignSecretHex = configuredPresignHex ?? (isDevelopment ? DevPresignSecretHex : null);
+
+      if (presignSecretHex is null)
+      {
+         throw new InvalidOperationException("Storage:PresignSecretHex must be configured with at least 64 hex characters (256 bits) outside Development.");
+      }
+
+      var presignKeyBytes = ParseSecretHex(presignSecretHex, "Storage:PresignSecretHex");
+      byte[]? mediaKeyBytes = null;
+      PresignKeyMaterial? presignKey = null;
+      PresignKeyMaterial? mediaSigningKey = null;
 
       try
       {
          presignKey = new PresignKeyMaterial("v1", presignKeyBytes);
+
+         var explicitMediaSecretHex = NonEmpty(storageConfig["MediaTransformSecretHex"]);
+         var mediaSection = storageConfig.GetSection("WebHost:Media");
+         var requireMediaSignatures = ParseBool(mediaSection["RequireSignatureForAdHocTransforms"], false);
+
+         if (explicitMediaSecretHex is not null)
+         {
+            mediaKeyBytes = ParseSecretHex(explicitMediaSecretHex, "Storage:MediaTransformSecretHex");
+            mediaSigningKey = new PresignKeyMaterial("m1", mediaKeyBytes);
+         }
+         else if (requireMediaSignatures)
+         {
+            mediaKeyBytes = HMACSHA256.HashData(presignKeyBytes, "beskar-storage-media-transform-v1"u8);
+            mediaSigningKey = new PresignKeyMaterial("m1", mediaKeyBytes);
+         }
+      }
+      catch
+      {
+         presignKey?.Dispose();
+         mediaSigningKey?.Dispose();
+         throw;
       }
       finally
       {
          CryptographicOperations.ZeroMemory(presignKeyBytes);
+
+         if (mediaKeyBytes is not null)
+         {
+            CryptographicOperations.ZeroMemory(mediaKeyBytes);
+         }
+      }
+
+      shutdownDisposables.Add(presignKey);
+
+      if (mediaSigningKey is not null)
+      {
+         shutdownDisposables.Add(mediaSigningKey);
       }
 
       var signedBasePath = CombinePrefix(webHostOptions.BasePath, webHostOptions.Api.RoutePrefix);
@@ -99,10 +168,18 @@ internal static partial class StorageServerConfigurator
       {
          var name = NonEmpty(sqliteSection["Name"]) ?? "sqlite";
          var dbFile = ResolveSubPath(dataDir, NonEmpty(sqliteSection["DatabaseFile"]) ?? "blobs.db");
+         var dbDir = Path.GetDirectoryName(dbFile);
+
+         if (!string.IsNullOrEmpty(dbDir))
+         {
+            Directory.CreateDirectory(dbDir);
+         }
+
+         var csb = new SqliteConnectionStringBuilder { DataSource = dbFile };
          storage.AddSqliteStore(new SqliteBlobStoreOptions
          {
             Name = name,
-            ConnectionString = $"Data Source={dbFile}"
+            ConnectionString = csb.ToString()
          }, isDefault: string.Equals(name, defaultStore, StringComparison.Ordinal));
          registeredStores.Add(name);
       }
@@ -153,8 +230,13 @@ internal static partial class StorageServerConfigurator
          registeredStores.Add(name);
       }
 
-      if (defaultStore is not null && registeredStores.Contains(defaultStore))
+      if (defaultStore is not null)
       {
+         if (!registeredStores.Contains(defaultStore))
+         {
+            throw new InvalidOperationException($"Configured Storage:DefaultStore '{defaultStore}' does not match any enabled store.");
+         }
+
          storage.WithDefaultStore(defaultStore);
       }
 
@@ -200,8 +282,8 @@ internal static partial class StorageServerConfigurator
          }
       }
 
-      var mediaSection = storageConfig.GetSection("WebHost:Media");
-      var cacheStore = NonEmpty(mediaSection["DerivativeCacheStoreName"]);
+      var mediaCfgSection = storageConfig.GetSection("WebHost:Media");
+      var cacheStore = NonEmpty(mediaCfgSection["DerivativeCacheStoreName"]);
 
       if (cacheStore is not null && !registeredStores.Contains(cacheStore))
       {
@@ -214,21 +296,37 @@ internal static partial class StorageServerConfigurator
       {
          MediaRoutePrefix = string.IsNullOrEmpty(mediaRoutePrefix) ? "/media" : mediaRoutePrefix,
          DerivativeCacheStoreName = cacheStore,
-         RequireSignatureForAdHocTransforms = ParseBool(mediaSection["RequireSignatureForAdHocTransforms"], false)
+         TransformSigningKey = mediaSigningKey,
+         RequireSignatureForAdHocTransforms = ParseBool(mediaCfgSection["RequireSignatureForAdHocTransforms"], false)
       });
    }
 
    public static bool UsesDefaultDevSecrets(IConfiguration storageConfig, BeskarStorageWebHostOptions webHostOptions)
    {
-      var presignHex = storageConfig["PresignSecretHex"] ?? DevPresignSecretHex;
+      var presignHex = NonEmpty(storageConfig["PresignSecretHex"]);
 
-      if (string.Equals(presignHex, DevPresignSecretHex, StringComparison.OrdinalIgnoreCase))
+      if (presignHex is null || string.Equals(presignHex, DevPresignSecretHex, StringComparison.OrdinalIgnoreCase))
       {
          return true;
       }
 
-      return webHostOptions.EnableS3Gateway
-         && string.Equals(webHostOptions.S3Gateway?.SecretAccessKey, DevS3Secret, StringComparison.Ordinal);
+      if (webHostOptions.EnableS3Gateway && webHostOptions.S3Gateway is not null)
+      {
+         if (string.Equals(webHostOptions.S3Gateway.SecretAccessKey, DevS3Secret, StringComparison.Ordinal))
+         {
+            return true;
+         }
+
+         for (var i = 0; i < webHostOptions.S3Gateway.Credentials.Count; i++)
+         {
+            if (string.Equals(webHostOptions.S3Gateway.Credentials[i].SecretAccessKey, DevS3Secret, StringComparison.Ordinal))
+            {
+               return true;
+            }
+         }
+      }
+
+      return false;
    }
 
    public static string[] GetCorsAllowedOrigins(IConfiguration storageConfig)
@@ -253,6 +351,28 @@ internal static partial class StorageServerConfigurator
       }
 
       return [.. origins];
+   }
+
+   private static byte[] ParseSecretHex(string hex, string configKey)
+   {
+      byte[] bytes;
+
+      try
+      {
+         bytes = Convert.FromHexString(hex);
+      }
+      catch (FormatException ex)
+      {
+         throw new InvalidOperationException($"{configKey} must be valid hexadecimal bytes.", ex);
+      }
+
+      if (bytes.Length < 32)
+      {
+         CryptographicOperations.ZeroMemory(bytes);
+         throw new InvalidOperationException($"{configKey} must decode to at least 32 bytes (64 hex characters).");
+      }
+
+      return bytes;
    }
 
    private static string CombinePrefix(string basePrefix, string childPrefix)

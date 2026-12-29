@@ -19,7 +19,7 @@ public sealed partial class StorageGenerator : IIncrementalGenerator
       var bucketCatalogs = context.SyntaxProvider
          .ForAttributeWithMetadataName(
             StorageBucketAttributeMetadataName,
-            static (node, _) => node is ClassDeclarationSyntax,
+            static (node, _) => node is ClassDeclarationSyntax or RecordDeclarationSyntax,
             TransformCatalogFromBucketAttribute)
          .Where(static x => x.HasValue || x.Diagnostics.Length > 0)
          .WithTrackingName("StorageBucketCatalogs");
@@ -27,7 +27,7 @@ public sealed partial class StorageGenerator : IIncrementalGenerator
       var presetOnlyCatalogs = context.SyntaxProvider
          .ForAttributeWithMetadataName(
             MediaPresetAttributeMetadataName,
-            static (node, _) => node is ClassDeclarationSyntax,
+            static (node, _) => node is ClassDeclarationSyntax or RecordDeclarationSyntax,
             TransformCatalogFromPresetOnlyAttribute)
          .Where(static x => x.HasValue || x.Diagnostics.Length > 0)
          .WithTrackingName("MediaPresetOnlyCatalogs");

@@ -32,7 +32,9 @@ public sealed partial class StorageGenerator
    {
       ct.ThrowIfCancellationRequested();
 
-      if (context.TargetSymbol is not INamedTypeSymbol typeSymbol || context.TargetNode is not ClassDeclarationSyntax classSyntax)
+      if (context.TargetSymbol is not INamedTypeSymbol typeSymbol
+         || typeSymbol.TypeKind != TypeKind.Class
+         || context.TargetNode is not TypeDeclarationSyntax typeSyntax)
       {
          return DiagnosticBuilder<StorageCatalogSpec>.CreateEmpty();
       }
@@ -43,13 +45,13 @@ public sealed partial class StorageGenerator
       }
 
       if (typeSymbol.DeclaringSyntaxReferences.Length > 1
-         && !IsCanonicalPartialDeclaration(typeSymbol, classSyntax, matchBucket: !skipIfHasBucketAttribute, ct))
+         && !IsCanonicalPartialDeclaration(typeSymbol, typeSyntax, matchBucket: !skipIfHasBucketAttribute, ct))
       {
          return DiagnosticBuilder<StorageCatalogSpec>.CreateEmpty();
       }
 
       using var builder = DiagnosticBuilder<StorageCatalogSpec>.Create();
-      var location = classSyntax.Identifier.GetLocation();
+      var location = typeSyntax.Identifier.GetLocation();
 
       if (typeSymbol.TypeParameters.Length > 0 || HasGenericContainingType(typeSymbol))
       {
@@ -63,9 +65,17 @@ public sealed partial class StorageGenerator
          return builder.Build();
       }
 
-      if (!IsPartialDeclaration(classSyntax) || !AreAllContainingTypesPartial(typeSymbol))
+      if (!IsPartialDeclaration(typeSyntax))
       {
          builder.Add(TypeMustBePartial.Id, location, typeSymbol.Name);
+         return builder.Build();
+      }
+
+      var nonPartialContaining = FindFirstNonPartialContainingType(typeSymbol, ct);
+
+      if (nonPartialContaining is not null)
+      {
+         builder.Add(TypeMustBePartial.Id, location, nonPartialContaining.Name);
          return builder.Build();
       }
 
@@ -101,7 +111,7 @@ public sealed partial class StorageGenerator
 
          if (isBucket)
          {
-            ParseBucketAttribute(attr, typeSymbol.Name, attrLocation, seenBucketIdentifiers, buckets, builder);
+            ParseBucketAttribute(attr, typeSymbol, attrLocation, seenBucketIdentifiers, buckets, builder);
          }
          else
          {
@@ -112,6 +122,11 @@ public sealed partial class StorageGenerator
       if (presets.Count > 0 && seenBucketIdentifiers.Contains("Presets"))
       {
          builder.Add(DuplicateBucketName.Id, location, "Presets", typeSymbol.Name);
+      }
+
+      if (presets.Count > 0 && string.Equals(typeSymbol.Name, "Presets", StringComparison.Ordinal))
+      {
+         builder.Add(MemberNameCollision.Id, location, "Presets", typeSymbol.Name);
       }
 
       if (builder.HasDiagnostics || (buckets.Count == 0 && presets.Count == 0))
@@ -132,6 +147,7 @@ public sealed partial class StorageGenerator
             : typeSymbol.IsAbstract
                ? "abstract "
                : string.Empty;
+      var typeKeyword = typeSymbol.IsRecord ? "record" : "class";
 
       var hintName = BuildHintName(ns, containingTypes, typeSymbol.Name);
 
@@ -139,6 +155,7 @@ public sealed partial class StorageGenerator
          ns,
          accessibility,
          modifiers,
+         typeKeyword,
          typeSymbol.Name,
          hintName,
          containingTypes,
@@ -150,7 +167,7 @@ public sealed partial class StorageGenerator
 
    private static bool IsCanonicalPartialDeclaration(
       INamedTypeSymbol typeSymbol,
-      ClassDeclarationSyntax currentSyntax,
+      TypeDeclarationSyntax currentSyntax,
       bool matchBucket,
       CancellationToken ct)
    {
@@ -169,15 +186,15 @@ public sealed partial class StorageGenerator
          }
 
          var attrSyntax = attr.ApplicationSyntaxReference.GetSyntax(ct);
-         var ownerClass = attrSyntax.Parent?.Parent as ClassDeclarationSyntax;
+         var ownerType = attrSyntax.Parent?.Parent as TypeDeclarationSyntax;
 
-         if (ownerClass is null)
+         if (ownerType is null)
          {
             continue;
          }
 
-         return ownerClass.SyntaxTree == currentSyntax.SyntaxTree
-            && ownerClass.Span == currentSyntax.Span;
+         return ownerType.SyntaxTree == currentSyntax.SyntaxTree
+            && ownerType.Span == currentSyntax.Span;
       }
 
       return true;
@@ -185,12 +202,13 @@ public sealed partial class StorageGenerator
 
    private static void ParseBucketAttribute(
       AttributeData attr,
-      string typeName,
+      INamedTypeSymbol typeSymbol,
       Location location,
       HashSet<string> seenIds,
       List<StorageBucketSpec> buckets,
       DiagnosticBuilder<StorageCatalogSpec> builder)
    {
+      var typeName = typeSymbol.Name;
       var rawName = attr.ConstructorArguments.Length > 0 && attr.ConstructorArguments[0].Value is string s ? s : string.Empty;
 
       if (string.IsNullOrWhiteSpace(rawName) || !ContainsAlphaNum(rawName))
@@ -200,15 +218,26 @@ public sealed partial class StorageGenerator
       }
 
       var pascal = ToPascalIdentifier(rawName);
+      var hasError = false;
 
       if (!seenIds.Add(pascal))
       {
          builder.Add(DuplicateBucketName.Id, location, rawName, typeName);
-         return;
+         hasError = true;
+      }
+
+      if (string.Equals(pascal, typeName, StringComparison.Ordinal)
+         || IsReservedBucketMemberName(pascal)
+         || (typeSymbol.IsRecord && IsSynthesizedRecordMemberName(pascal)))
+      {
+         builder.Add(MemberNameCollision.Id, location, pascal, typeName);
+         hasError = true;
       }
 
       string? storeName = null;
+      var storeNameSpecified = false;
       string? keyPrefix = null;
+      var keyPrefixSpecified = false;
       long maxBytes = 0;
       string[] allowedMimes = [];
       string? cacheControl = null;
@@ -219,9 +248,11 @@ public sealed partial class StorageGenerator
          {
             case "StoreName":
                storeName = named.Value.Value as string;
+               storeNameSpecified = !named.Value.IsNull;
                break;
             case "KeyPrefix":
                keyPrefix = named.Value.Value as string;
+               keyPrefixSpecified = !named.Value.IsNull;
                break;
             case "MaxBytes":
                if (named.Value.Value is long mb)
@@ -254,26 +285,37 @@ public sealed partial class StorageGenerator
       if (maxBytes < 0)
       {
          builder.Add(InvalidMaxBytes.Id, location, rawName, maxBytes.ToString(CultureInfo.InvariantCulture));
-         return;
+         hasError = true;
       }
 
-      if (storeName is not null && !string.IsNullOrWhiteSpace(storeName) && !IsValidStoreName(storeName))
+      if (storeNameSpecified && !IsValidStoreName(storeName ?? string.Empty))
       {
-         builder.Add(InvalidBucketStoreName.Id, location, rawName, storeName);
-         return;
+         builder.Add(InvalidBucketStoreName.Id, location, rawName, storeName ?? string.Empty);
+         hasError = true;
       }
 
-      if (keyPrefix is not null && !string.IsNullOrWhiteSpace(keyPrefix) && !IsSafeKeyPrefix(keyPrefix))
+      if (keyPrefixSpecified && !IsSafeKeyPrefix(keyPrefix ?? string.Empty))
       {
-         builder.Add(InvalidBucketKeyPrefix.Id, location, rawName, keyPrefix);
+         builder.Add(InvalidBucketKeyPrefix.Id, location, rawName, keyPrefix ?? string.Empty);
+         hasError = true;
+      }
+
+      if (cacheControl is not null && !IsSafeHeaderValue(cacheControl))
+      {
+         builder.Add(InvalidBucketCacheControl.Id, location, rawName);
+         hasError = true;
+      }
+
+      if (hasError)
+      {
          return;
       }
 
       buckets.Add(new StorageBucketSpec(
          rawName,
          pascal,
-         string.IsNullOrWhiteSpace(storeName) ? null : storeName,
-         string.IsNullOrWhiteSpace(keyPrefix) ? null : keyPrefix,
+         storeNameSpecified ? storeName : null,
+         keyPrefixSpecified ? keyPrefix : null,
          maxBytes,
          allowedMimes,
          string.IsNullOrWhiteSpace(cacheControl) ? null : cacheControl));
@@ -300,6 +342,12 @@ public sealed partial class StorageGenerator
       if (!seenIds.Add(pascal))
       {
          builder.Add(InvalidOrDuplicatePresetName.Id, location, rawName, typeName);
+         return;
+      }
+
+      if (string.Equals(pascal, "All", StringComparison.Ordinal) || string.Equals(pascal, "Presets", StringComparison.Ordinal))
+      {
+         builder.Add(MemberNameCollision.Id, location, pascal, typeName);
          return;
       }
 
@@ -491,9 +539,9 @@ public sealed partial class StorageGenerator
          return false;
       }
 
-      var utf8Bytes = Encoding.UTF8.GetByteCount(prefix);
+      var utf8Bytes = Encoding.UTF8.GetByteCount(trimmed.ToString());
 
-      if (utf8Bytes is 0 or > MaxKeyUtf8Bytes)
+      if (utf8Bytes is 0 or > MaxKeyUtf8Bytes - 2)
       {
          return false;
       }
@@ -508,6 +556,21 @@ public sealed partial class StorageGenerator
          if (!atEnd)
          {
             var ch = trimmed[i];
+
+            if (char.IsHighSurrogate(ch))
+            {
+               if (i + 1 >= trimmed.Length || !char.IsLowSurrogate(trimmed[i + 1]))
+               {
+                  return false;
+               }
+            }
+            else if (char.IsLowSurrogate(ch))
+            {
+               if (i == 0 || !char.IsHighSurrogate(trimmed[i - 1]))
+               {
+                  return false;
+               }
+            }
 
             if (ch == '\\'
                || ch == '\0'
@@ -540,7 +603,7 @@ public sealed partial class StorageGenerator
 
          segmentCount++;
 
-         if (segmentCount > MaxKeySegmentDepth)
+         if (segmentCount > MaxKeySegmentDepth - 1)
          {
             return false;
          }
@@ -573,12 +636,7 @@ public sealed partial class StorageGenerator
    private static bool IsWindowsReservedSegment(ReadOnlySpan<char> segment)
    {
       var dot = segment.IndexOf('.');
-      var stem = dot >= 0 ? segment.Slice(0, dot) : segment;
-
-      if (stem.Length is < 3 or > 4)
-      {
-         return false;
-      }
+      var stem = (dot >= 0 ? segment.Slice(0, dot) : segment).TrimEnd(' ');
 
       if (stem.Length == 3)
       {
@@ -588,16 +646,68 @@ public sealed partial class StorageGenerator
             || EqualsAsciiIgnoreCase(stem, "NUL");
       }
 
-      var last = stem[3];
-
-      if (last is < '1' or > '9')
+      if (stem.Length == 4)
       {
-         return false;
+         var last = stem[3];
+
+         if (last is (< '1' or > '9') and not '\u00B9' and not '\u00B2' and not '\u00B3')
+         {
+            return false;
+         }
+
+         var prefix = stem.Slice(0, 3);
+         return EqualsAsciiIgnoreCase(prefix, "COM") || EqualsAsciiIgnoreCase(prefix, "LPT");
       }
 
-      var prefix = stem.Slice(0, 3);
-      return EqualsAsciiIgnoreCase(prefix, "COM") || EqualsAsciiIgnoreCase(prefix, "LPT");
+      if (stem.Length == 6)
+      {
+         return EqualsAsciiIgnoreCase(stem, "CONIN$");
+      }
+
+      if (stem.Length == 7)
+      {
+         return EqualsAsciiIgnoreCase(stem, "CONOUT$");
+      }
+
+      return false;
    }
+
+   private static bool IsSafeHeaderValue(string value)
+   {
+      for (var i = 0; i < value.Length; i++)
+      {
+         var ch = value[i];
+
+         if (ch != '\t' && (ch < 0x20 || ch > 0x7E))
+         {
+            return false;
+         }
+      }
+
+      return true;
+   }
+
+   private static bool IsSynthesizedRecordMemberName(string identifier)
+      => identifier is "Equals"
+         or "GetHashCode"
+         or "ToString"
+         or "EqualityContract"
+         or "PrintMembers";
+
+   private static bool IsReservedBucketMemberName(string identifier)
+      => identifier is "BucketName"
+         or "StoreName"
+         or "KeyPrefix"
+         or "MaxBytes"
+         or "DefaultCacheControl"
+         or "AllowedMimeTypes"
+         or "ResolveKey"
+         or "CreatePutOptions"
+         or "PutAsync"
+         or "OpenReadAsync"
+         or "GetMetadataAsync"
+         or "DeleteAsync"
+         or "CreatePresignedUrlAsync";
 
    private static bool EqualsAsciiIgnoreCase(ReadOnlySpan<char> value, string upperAscii)
    {
@@ -640,17 +750,18 @@ public sealed partial class StorageGenerator
       return false;
    }
 
-   private static bool AreAllContainingTypesPartial(INamedTypeSymbol symbol)
+   private static INamedTypeSymbol? FindFirstNonPartialContainingType(INamedTypeSymbol symbol, CancellationToken ct)
    {
       var current = symbol.ContainingType;
 
       while (current is not null)
       {
+         ct.ThrowIfCancellationRequested();
          var anyPartial = false;
 
          for (var i = 0; i < current.DeclaringSyntaxReferences.Length; i++)
          {
-            if (current.DeclaringSyntaxReferences[i].GetSyntax() is TypeDeclarationSyntax tds && IsPartialDeclaration(tds))
+            if (current.DeclaringSyntaxReferences[i].GetSyntax(ct) is TypeDeclarationSyntax tds && IsPartialDeclaration(tds))
             {
                anyPartial = true;
                break;
@@ -659,13 +770,13 @@ public sealed partial class StorageGenerator
 
          if (!anyPartial)
          {
-            return false;
+            return current;
          }
 
          current = current.ContainingType;
       }
 
-      return true;
+      return null;
    }
 
    private static SequenceArray<ContainingTypeSpec> CollectContainingTypes(INamedTypeSymbol symbol)
@@ -719,16 +830,61 @@ public sealed partial class StorageGenerator
 
       if (ns is { Length: > 0 })
       {
-         parts.Add(ns);
+         parts.Add(SanitizeHintSegment(ns));
       }
 
       for (var i = 0; i < containing.Length; i++)
       {
-         parts.Add(containing[i].TypeDeclarationName.TrimStart('@'));
+         parts.Add(SanitizeHintSegment(containing[i].TypeDeclarationName));
       }
 
-      parts.Add(typeName);
-      return $"{string.Join(".", parts)}.StorageCatalog.g.cs";
+      parts.Add(SanitizeHintSegment(typeName));
+
+      var fullRaw = string.Join(".", parts);
+      var hash = ComputeFnv1a32Hex(fullRaw);
+      return $"{fullRaw}_{hash}.StorageCatalog.g.cs";
+   }
+
+   private static string SanitizeHintSegment(string value)
+   {
+      var sb = new StringBuilder(value.Length);
+
+      for (var i = 0; i < value.Length; i++)
+      {
+         var ch = value[i];
+
+         if (ch == '@')
+         {
+            continue;
+         }
+
+         if ((ch >= 'a' && ch <= 'z')
+            || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9')
+            || ch is '.' or '_' or '-')
+         {
+            sb.Append(ch);
+         }
+         else
+         {
+            sb.Append('_');
+         }
+      }
+
+      return sb.ToString();
+   }
+
+   private static string ComputeFnv1a32Hex(string value)
+   {
+      uint hash = 2166136261u;
+
+      for (var i = 0; i < value.Length; i++)
+      {
+         hash ^= value[i];
+         hash *= 16777619u;
+      }
+
+      return hash.ToString("x8", CultureInfo.InvariantCulture);
    }
 
    private static bool ContainsAlphaNum(string value)

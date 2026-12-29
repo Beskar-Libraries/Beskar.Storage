@@ -6,6 +6,7 @@ internal readonly record struct StorageCatalogSpec(
    string? Namespace,
    string Accessibility,
    string Modifiers,
+   string TypeKeyword,
    string TypeName,
    string HintName,
    SequenceArray<ContainingTypeSpec> ContainingTypes,

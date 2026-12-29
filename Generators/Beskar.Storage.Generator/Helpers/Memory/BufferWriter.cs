@@ -105,6 +105,11 @@ internal ref struct BufferWriter<T>
    {
       ThrowIfDisposed();
 
+      if (length < 0)
+      {
+         throw new ArgumentOutOfRangeException(nameof(length), "Length must not be negative.");
+      }
+
       var start = _position;
       var freeCapacity = _span.Length - _position;
 
