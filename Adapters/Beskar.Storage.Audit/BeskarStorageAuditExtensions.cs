@@ -2,6 +2,7 @@ using Beskar.Audit.Contracts.Interfaces;
 using Beskar.Storage.Contracts.Interfaces;
 using Beskar.Storage.Extensions;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Beskar.Storage.Audit;
 
@@ -17,9 +18,25 @@ public static class BeskarStorageAuditExtensions
       {
          ArgumentNullException.ThrowIfNull(builder);
 
-         builder.Services.AddSingleton<IStorageObserver>(sp => new BeskarAuditStorageObserver(
+         var alreadyRegistered = false;
+
+         for (var i = 0; i < builder.Services.Count; i++)
+         {
+            if (builder.Services[i].ServiceType == typeof(BeskarAuditStorageObserver))
+            {
+               alreadyRegistered = true;
+               break;
+            }
+         }
+
+         builder.Services.Replace(ServiceDescriptor.Singleton(sp => new BeskarAuditStorageObserver(
             sp.GetRequiredService<IAuditRecorder>(),
-            recordReads));
+            recordReads)));
+
+         if (!alreadyRegistered)
+         {
+            builder.Services.AddSingleton<IStorageObserver>(sp => sp.GetRequiredService<BeskarAuditStorageObserver>());
+         }
 
          return builder;
       }
