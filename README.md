@@ -3,7 +3,7 @@
 </p>
 <p align="center">
    Unified <code>.NET 11</code> blob storage, immutable pre-compressed static web assets, and responsive media pipeline.<br/>
-   One <code>IBlobStore</code> swapping cleanly between Local Disk (1-binary), zero-SDK S3/R2/MinIO SigV4, SQLite, and PostgreSQL, with magic-byte MIME verification, HMAC &amp; SigV4 presigned URLs, self-hosted S3 gateway, optional <code>Beskar.Secrets</code> AES-256-GCM encryption, and a cached responsive media pipeline via pluggable <code>IImageProcessor</code>.<br/><br/>
+   One <code>IBlobStore</code> swapping cleanly between Local Disk (1-binary), zero-SDK S3/R2/MinIO SigV4, SQLite, and PostgreSQL, with magic-byte MIME verification, HMAC &amp; SigV4 presigned URLs, self-hosted S3 gateway, and a cached responsive media pipeline via pluggable <code>IImageProcessor</code>.<br/><br/>
    <a href="#license">License</a>
 </p>
 <br/>

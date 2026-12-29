@@ -16,7 +16,7 @@
       <Authors>Marvin Drude</Authors>
       <Copyright>Copyright (c) Marvin Drude</Copyright>
       <PackageLicenseExpression>MIT</PackageLicenseExpression>
-      <PackageTags>Storage Blob S3 R2 MinIO SigV4 StaticAssets Brotli Zstd MediaPipeline ImageResize Encryption SQLite PostgreSQL AspNetCore SourceGenerator Performance ZeroAllocation AOT</PackageTags>
+      <PackageTags>Storage Blob S3 R2 MinIO SigV4 StaticAssets Brotli Zstd MediaPipeline SQLite PostgreSQL AspNetCore SourceGenerator Performance ZeroAllocation AOT</PackageTags>
       <PackageProjectUrl>https://github.com/Beskar-Libraries/Beskar.Storage</PackageProjectUrl>
       <PublishRepositoryUrl>true</PublishRepositoryUrl>
       <RepositoryUrl>https://github.com/Beskar-Libraries/Beskar.Storage</RepositoryUrl>

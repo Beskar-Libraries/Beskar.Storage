@@ -26,7 +26,6 @@
    </Folder>
    <Folder Name="/Adapters/">
       <Project Path="Adapters/Beskar.Storage.AspNetCore/Beskar.Storage.AspNetCore.csproj" />
-      <Project Path="Adapters/Beskar.Storage.Secrets/Beskar.Storage.Secrets.csproj" />
       <Project Path="Adapters/Beskar.Storage.Sqlite/Beskar.Storage.Sqlite.csproj" />
       <Project Path="Adapters/Beskar.Storage.PostgreSql/Beskar.Storage.PostgreSql.csproj" />
       <Project Path="Adapters/Beskar.Storage.Audit/Beskar.Storage.Audit.csproj" />
@@ -39,7 +38,7 @@
       <Project Path="Examples/Beskar.Storage.Example.Core/Beskar.Storage.Example.Core.csproj" />
       <Project Path="Examples/Beskar.Storage.Example.AspNetCore/Beskar.Storage.Example.AspNetCore.csproj" />
       <Project Path="Examples/Beskar.Storage.Example.CustomHost/Beskar.Storage.Example.CustomHost.csproj" />
-      <Project Path="Examples/Beskar.Storage.Example.EncryptionAndAudit/Beskar.Storage.Example.EncryptionAndAudit.csproj" />
+      <Project Path="Examples/Beskar.Storage.Example.AuditAndLeases/Beskar.Storage.Example.AuditAndLeases.csproj" />
       <Project Path="Examples/Beskar.Storage.Example.MediaPipeline/Beskar.Storage.Example.MediaPipeline.csproj" />
    </Folder>
    <Folder Name="/Benchmarks/">

@@ -40,9 +40,6 @@ internal static class LocalDiskMetadataSerializer
          WriteNullableString(ref writer, metadata.ContentDisposition);
          WriteByte(ref writer, (byte)metadata.ContentEncoding);
          WriteByte(ref writer, (byte)metadata.Tier);
-         WriteByte(ref writer, metadata.IsEncrypted ? (byte)1 : (byte)0);
-         WriteNullableString(ref writer, metadata.EncryptionKeyName);
-         WriteNullableUInt32(ref writer, metadata.EncryptionKeyVersion);
          WriteNullableString(ref writer, metadata.VersionId);
          WriteDictionary(ref writer, metadata.CustomMetadata);
          WriteDictionary(ref writer, metadata.Tags);
@@ -96,9 +93,6 @@ internal static class LocalDiskMetadataSerializer
          || !TryReadNullableString(bytes, ref offset, out var contentDisposition)
          || !TryReadByte(bytes, ref offset, out var encodingByte)
          || !TryReadByte(bytes, ref offset, out var tierByte)
-         || !TryReadByte(bytes, ref offset, out var encryptedByte)
-         || !TryReadNullableString(bytes, ref offset, out var encKeyName)
-         || !TryReadNullableUInt32(bytes, ref offset, out var encKeyVersion)
          || !TryReadNullableString(bytes, ref offset, out var versionId)
          || !TryReadDictionary(bytes, ref offset, out var customMeta)
          || !TryReadDictionary(bytes, ref offset, out var tags))
@@ -121,9 +115,6 @@ internal static class LocalDiskMetadataSerializer
          ContentDisposition = contentDisposition,
          ContentEncoding = (ContentCompression)encodingByte,
          Tier = (StorageTier)tierByte,
-         IsEncrypted = encryptedByte == 1,
-         EncryptionKeyName = encKeyName,
-         EncryptionKeyVersion = encKeyVersion,
          VersionId = versionId,
          CustomMetadata = customMeta,
          Tags = tags
@@ -162,18 +153,6 @@ internal static class LocalDiskMetadataSerializer
 
       WriteByte(ref writer, 1);
       WriteInt64(ref writer, value.Value);
-   }
-
-   private static void WriteNullableUInt32(ref BufferWriter<byte> writer, uint? value)
-   {
-      if (value is null)
-      {
-         WriteByte(ref writer, 0);
-         return;
-      }
-
-      WriteByte(ref writer, 1);
-      WriteUInt32(ref writer, value.Value);
    }
 
    private static void WriteString(ref BufferWriter<byte> writer, string value)
@@ -282,30 +261,6 @@ internal static class LocalDiskMetadataSerializer
       }
 
       if (!TryReadInt64(bytes, ref offset, out var raw))
-      {
-         value = null;
-         return false;
-      }
-
-      value = raw;
-      return true;
-   }
-
-   private static bool TryReadNullableUInt32(ReadOnlySpan<byte> bytes, ref int offset, out uint? value)
-   {
-      if (!TryReadByte(bytes, ref offset, out var flag))
-      {
-         value = null;
-         return false;
-      }
-
-      if (flag == 0)
-      {
-         value = null;
-         return true;
-      }
-
-      if (!TryReadUInt32(bytes, ref offset, out var raw))
       {
          value = null;
          return false;

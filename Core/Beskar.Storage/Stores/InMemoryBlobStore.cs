@@ -820,7 +820,6 @@ public sealed class InMemoryBlobStore : IMultipartBlobStore, ISweepableBlobStore
             ContentDisposition = opts.ContentDisposition,
             ContentEncoding = opts.ContentEncoding,
             Tier = opts.Tier,
-            IsEncrypted = false,
             CustomMetadata = CloneDictionary(opts.CustomMetadata),
             Tags = CloneDictionary(opts.Tags)
          };

@@ -9,7 +9,6 @@
    <ItemGroup>
       <ProjectReference Include="..\..\Core\Beskar.Storage.Contracts\Beskar.Storage.Contracts.csproj" />
       <ProjectReference Include="..\..\Core\Beskar.Storage\Beskar.Storage.csproj" />
-      <ProjectReference Include="..\..\Adapters\Beskar.Storage.Secrets\Beskar.Storage.Secrets.csproj" />
       <ProjectReference Include="..\..\Adapters\Beskar.Storage.Sqlite\Beskar.Storage.Sqlite.csproj" />
       <ProjectReference Include="..\..\Adapters\Beskar.Storage.PostgreSql\Beskar.Storage.PostgreSql.csproj" />
       <ProjectReference Include="..\..\Adapters\Beskar.Storage.Audit\Beskar.Storage.Audit.csproj" />
@@ -20,7 +19,6 @@
    <ItemGroup>
       <PackageReference Include="Beskar.Audit" />
       <PackageReference Include="Beskar.Leases" />
-      <PackageReference Include="Beskar.Secrets" />
       <PackageReference Include="Microsoft.AspNetCore.TestHost" />
       <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
       <PackageReference Include="TUnit" />

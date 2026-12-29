@@ -11,13 +11,11 @@
       <ProjectReference Include="..\..\Core\Beskar.Storage\Beskar.Storage.csproj" />
       <ProjectReference Include="..\..\Adapters\Beskar.Storage.AspNetCore\Beskar.Storage.AspNetCore.csproj" />
       <ProjectReference Include="..\..\Adapters\Beskar.Storage.Sqlite\Beskar.Storage.Sqlite.csproj" />
-      <ProjectReference Include="..\..\Adapters\Beskar.Storage.Secrets\Beskar.Storage.Secrets.csproj" />
       <ProjectReference Include="..\..\Adapters\Beskar.Storage.Audit\Beskar.Storage.Audit.csproj" />
    </ItemGroup>
 
    <ItemGroup>
       <PackageReference Include="Beskar.Audit" />
-      <PackageReference Include="Beskar.Secrets" />
    </ItemGroup>
 
 </Project>

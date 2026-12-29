@@ -42,12 +42,9 @@ public enum StorageCapability : uint
    /// <summary>Supports streaming reads and writes without full in-memory buffering.</summary>
    Streaming = 1u << 10,
 
-   /// <summary>Applies authenticated encryption at rest.</summary>
-   EncryptionAtRest = 1u << 11,
-
    /// <summary>Replicates writes to multiple backing stores.</summary>
-   Replication = 1u << 12,
+   Replication = 1u << 11,
 
    /// <summary>Supports periodic expired-blob and orphan maintenance sweeps.</summary>
-   ExpirationSweep = 1u << 13
+   ExpirationSweep = 1u << 12
 }

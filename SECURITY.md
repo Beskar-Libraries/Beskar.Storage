@@ -25,10 +25,10 @@ We take the security of `Beskar.Storage` seriously. If you discover a potential 
 
 When deploying **Beskar.Storage** in production:
 * Keep `VerifyMagicBytes = true` (default) on untrusted uploads to block active web content (`text/html`, `image/svg+xml`, script polyglots) masquerading behind benign file extensions.
-* Keep `AllowEncryptedStores = false` (default) on public `/media` endpoints so client-side encrypted vaults are never accidentally exposed without explicit authorization.
+* Scope `MediaAllowedStores` / `MediaDeniedStores` explicitly on public `/media` endpoints so internal or private backing stores are never exposed publicly.
 * Configure explicit `ApiKey` or `AuthorizeAsync` on `StorageApiOptions` and `StorageHostOptions`, rotate HMAC presign and S3 gateway credentials via multi-key configurations, and never reuse development secrets in production.
 * Enable `RequireSignatureForAdHocTransforms = true` on public-facing media pipelines to prevent cache-amplification DoS via arbitrary resize parameters.
-* Use `Beskar.Storage.Secrets` (`AES-256-GCM` with canonical store/key/content-type AAD binding) for sensitive blobs and `Beskar.Storage.Audit` for tamper-evident SHA-256 hash-chained storage audit logs.
+* Pair `Beskar.Storage.Audit` for tamper-evident SHA-256 hash-chained storage audit logs and enforce storage-layer encryption (S3 SSE-KMS, disk encryption, or PostgreSQL TDE) where required by compliance.
 
 ## Code Integrity
 

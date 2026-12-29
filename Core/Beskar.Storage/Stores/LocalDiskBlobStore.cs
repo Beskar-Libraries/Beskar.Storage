@@ -234,7 +234,6 @@ public sealed class LocalDiskBlobStore : IMultipartBlobStore, ISweepableBlobStor
             ContentDisposition = opts.ContentDisposition,
             ContentEncoding = opts.ContentEncoding,
             Tier = opts.Tier,
-            IsEncrypted = false,
             VersionId = generation,
             CustomMetadata = opts.CustomMetadata is null || opts.CustomMetadata.Count == 0
                ? ReadOnlyDictionary<string, string>.Empty

@@ -56,42 +56,33 @@ public enum StorageErrorCode : byte
    /// <summary>The caller is not authorized to perform the requested operation.</summary>
    Unauthorized = 15,
 
-   /// <summary>The operation requires an encryption provider or key that is not configured.</summary>
-   EncryptionRequired = 16,
-
-   /// <summary>Encrypting the blob payload failed.</summary>
-   EncryptionFailed = 17,
-
-   /// <summary>Authenticating or decrypting the blob payload failed.</summary>
-   DecryptionFailed = 18,
-
    /// <summary>The backing store capacity or object quota was exceeded.</summary>
-   QuotaExceeded = 19,
+   QuotaExceeded = 16,
 
    /// <summary>The target backing store or pipeline does not support the requested operation.</summary>
-   UnsupportedOperation = 20,
+   UnsupportedOperation = 17,
 
    /// <summary>The requested image or media format is not supported.</summary>
-   UnsupportedMediaFormat = 21,
+   UnsupportedMediaFormat = 18,
 
    /// <summary>Image decoding, transformation, or encoding failed.</summary>
-   ImageProcessingFailed = 22,
+   ImageProcessingFailed = 19,
 
    /// <summary>The input image exceeded safe pixel or dimension bounds.</summary>
-   DecompressionBomb = 23,
+   DecompressionBomb = 20,
 
    /// <summary>The underlying storage backend is unavailable or returned a transport failure.</summary>
-   BackendUnavailable = 24,
+   BackendUnavailable = 21,
 
    /// <summary>The storage operation timed out.</summary>
-   Timeout = 25,
+   Timeout = 22,
 
    /// <summary>The storage operation was cancelled by the caller.</summary>
-   Cancelled = 26,
+   Cancelled = 23,
 
    /// <summary>An invalid argument or configuration value was provided.</summary>
-   InvalidArgument = 27,
+   InvalidArgument = 24,
 
    /// <summary>An unexpected internal failure occurred.</summary>
-   InternalError = 28
+   InternalError = 25
 }

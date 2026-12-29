@@ -89,18 +89,6 @@ public readonly record struct StorageError(
    public static StorageError Unauthorized(string message, string? storeName = null, string? key = null)
       => new(StorageErrorCode.Unauthorized, message, storeName, key);
 
-   /// <summary>Creates an encryption-required error.</summary>
-   public static StorageError EncryptionRequired(string message, string? storeName = null, string? key = null)
-      => new(StorageErrorCode.EncryptionRequired, message, storeName, key);
-
-   /// <summary>Creates an encryption-failed error.</summary>
-   public static StorageError EncryptionFailed(string message, string? storeName = null, string? key = null, Exception? innerException = null)
-      => new(StorageErrorCode.EncryptionFailed, message, storeName, key, innerException);
-
-   /// <summary>Creates a decryption-failed error.</summary>
-   public static StorageError DecryptionFailed(string message, string? storeName = null, string? key = null, Exception? innerException = null)
-      => new(StorageErrorCode.DecryptionFailed, message, storeName, key, innerException);
-
    /// <summary>Creates a quota-exceeded error.</summary>
    public static StorageError QuotaExceeded(string message, string? storeName = null, string? key = null)
       => new(StorageErrorCode.QuotaExceeded, message, storeName, key);

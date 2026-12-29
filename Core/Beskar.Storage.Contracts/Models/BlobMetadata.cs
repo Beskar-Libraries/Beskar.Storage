@@ -5,7 +5,7 @@ using Beskar.Storage.Contracts.Primitives;
 namespace Beskar.Storage.Contracts.Models;
 
 /// <summary>
-/// Immutable metadata describing a stored blob and its integrity, caching, and encryption attributes.
+/// Immutable metadata describing a stored blob and its integrity, caching, and lifecycle attributes.
 /// </summary>
 public sealed record BlobMetadata
 {
@@ -47,15 +47,6 @@ public sealed record BlobMetadata
 
    /// <summary>Gets the storage temperature tier.</summary>
    public StorageTier Tier { get; init; }
-
-   /// <summary>Gets a value indicating whether the stored payload is encrypted at rest.</summary>
-   public bool IsEncrypted { get; init; }
-
-   /// <summary>Gets the encryption key family name when <see cref="IsEncrypted"/> is <see langword="true"/>.</summary>
-   public string? EncryptionKeyName { get; init; }
-
-   /// <summary>Gets the encryption key version when <see cref="IsEncrypted"/> is <see langword="true"/>.</summary>
-   public uint? EncryptionKeyVersion { get; init; }
 
    /// <summary>Gets the optional backend-specific version identifier.</summary>
    public string? VersionId { get; init; }

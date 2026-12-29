@@ -3,7 +3,7 @@ using Beskar.Storage.Contracts.Enums;
 namespace Beskar.Storage.Contracts.Models;
 
 /// <summary>
-/// Options controlling upload validation, conditional preconditions, encryption, and store targeting.
+/// Options controlling upload validation, conditional preconditions, retention, and store targeting.
 /// </summary>
 public sealed record BlobPutOptions
 {
@@ -48,12 +48,6 @@ public sealed record BlobPutOptions
 
    /// <summary>Gets or sets an optional per-upload maximum size limit in bytes.</summary>
    public long? MaxBytes { get; init; }
-
-   /// <summary>Gets or sets an explicit override enabling or disabling encryption at rest.</summary>
-   public bool? Encrypt { get; init; }
-
-   /// <summary>Gets or sets an explicit encryption key family name.</summary>
-   public string? EncryptionKeyName { get; init; }
 
    /// <summary>Gets or sets an explicit target backing store name when writing through <c>IBlobStoreRouter</c>.</summary>
    public string? StoreName { get; init; }

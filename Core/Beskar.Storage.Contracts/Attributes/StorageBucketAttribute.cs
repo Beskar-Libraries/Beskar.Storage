@@ -27,12 +27,6 @@ public sealed class StorageBucketAttribute : Attribute
    /// <summary>Gets or sets optional allowed MIME types or wildcard patterns (for example, <c>image/*</c>).</summary>
    public string[]? AllowedMimeTypes { get; set; }
 
-   /// <summary>Gets or sets a value indicating whether blobs in this bucket require encryption at rest.</summary>
-   public bool Encrypted { get; set; }
-
-   /// <summary>Gets or sets the optional encryption key name used when <see cref="Encrypted"/> is enabled.</summary>
-   public string? EncryptionKeyName { get; set; }
-
    /// <summary>Gets or sets the default <c>Cache-Control</c> header applied to uploads in this bucket.</summary>
    public string? DefaultCacheControl { get; set; }
 }

@@ -33,7 +33,7 @@ This document defines the mandatory coding style, performance, security, and arc
 ## Beskar Ecosystem Usage
 * **Use `Beskar.Memory` for Low-Level Primitives**: Prefer `Beskar.Memory` (`BufferWriter<T>`, `SpanOwner<T>`, `MemoryOwner<T>`, `Result<TSuccess, TError>`, `VoidResult<TError>`) and `[FastEnum]`.
 * **Isolate Internal-Only Source Generators from NuGet Consumers**: Always reference internal-only generator packages (such as `Beskar.Memory.Code.EnumGenerator`) with `PrivateAssets="analyzers;build;buildTransitive"`.
-* **Optional First-Party Adapters**: Keep `Beskar.Storage.AspNetCore`, `Beskar.Storage.Secrets`, `Beskar.Storage.Sqlite`, `Beskar.Storage.PostgreSql`, `Beskar.Storage.Audit`, and `Beskar.Storage.Leases` decoupled under `Adapters/`, setting `PrivateAssets="none"` on `Beskar.Storage` where the bundled source generator should flow transitively.
+* **Optional First-Party Adapters**: Keep `Beskar.Storage.AspNetCore`, `Beskar.Storage.Sqlite`, `Beskar.Storage.PostgreSql`, `Beskar.Storage.Audit`, and `Beskar.Storage.Leases` decoupled under `Adapters/`, setting `PrivateAssets="none"` on `Beskar.Storage` where the bundled source generator should flow transitively.
 
 ## Custom Roslyn Source Generators
 * **Target `netstandard2.0` with `PolySharp`**: Roslyn incremental generators target `netstandard2.0` (`<LangVersion>preview</LangVersion>`, `<EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>`, `<AllowUnsafeBlocks>true</AllowUnsafeBlocks>`) with `PolySharp` (`PrivateAssets="all"`).

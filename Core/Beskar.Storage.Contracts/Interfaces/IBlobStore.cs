@@ -7,7 +7,7 @@ namespace Beskar.Storage.Contracts.Interfaces;
 
 /// <summary>
 /// Unified asynchronous blob storage contract swapping cleanly across local disk, S3/R2/MinIO,
-/// SQLite/PostgreSQL databases, in-memory stores, mirrored clusters, and encrypted wrappers.
+/// SQLite/PostgreSQL databases, in-memory stores, cached layers, and mirrored clusters.
 /// </summary>
 public interface IBlobStore
 {

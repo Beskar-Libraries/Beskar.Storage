@@ -32,18 +32,15 @@ public enum StorageOperationKind : byte
    /// <summary>A blob upload was rejected by MIME or magic-byte verification.</summary>
    MimeRejected = 7,
 
-   /// <summary>An encrypted blob was re-wrapped under a newer key version.</summary>
-   Rewrap = 8,
-
    /// <summary>A responsive media derivative was generated or served.</summary>
-   MediaTransform = 9,
+   MediaTransform = 8,
 
    /// <summary>A static web asset was served.</summary>
-   StaticAssetServed = 10,
+   StaticAssetServed = 9,
 
    /// <summary>Blobs matching a key prefix were batch-deleted.</summary>
-   DeleteByPrefix = 11,
+   DeleteByPrefix = 10,
 
    /// <summary>Expired blobs or orphaned fragments were purged by a maintenance sweep.</summary>
-   Sweep = 12
+   Sweep = 11
 }
