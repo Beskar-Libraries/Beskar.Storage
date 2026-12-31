@@ -30,7 +30,7 @@
 ![Code Poetry](https://img.shields.io/badge/code-is_poetry-orange)
 ![Issues](https://img.shields.io/github/issues/Beskar-Libraries/Beskar.Storage)
 ![Repo Size](https://img.shields.io/github/repo-size/Beskar-Libraries/Beskar.Storage.svg)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://raw.githubusercontent.com/Beskar-Libraries/Beskar.Storage/main/LICENSE.md)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/Beskar-Libraries/Beskar.Storage/blob/main/LICENSE.md)
 
 ## About
 
@@ -250,6 +250,6 @@ Detailed reference guides live in [`Documentation/`](https://github.com/Beskar-L
 
 ## License
 
-Beskar.Storage is free and open-source software licensed under the [MIT License](https://github.com/Beskar-Libraries/Beskar.Storage/blob/main/LICENSE.md).
+Beskar.Storage is free, source-available software licensed under the [MIT + No Capture License (MITNC-1.1)](https://github.com/Beskar-Libraries/Beskar.Storage/blob/main/LICENSE.md).
 
-Disclaimer: Beskar.Storage is an independent, free, open-source software project and is not affiliated with, endorsed by, or sponsored by The Walt Disney Company or Lucasfilm Ltd.
+Disclaimer: Beskar.Storage is an independent, free, source-available software project and is not affiliated with, endorsed by, or sponsored by The Walt Disney Company or Lucasfilm Ltd.
